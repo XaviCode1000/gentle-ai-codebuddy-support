@@ -122,7 +122,7 @@ func orchestratorAsset(agent model.AgentID) string {
 	switch agent {
 	case model.AgentClaudeCode:
 		return "claude/orchestrator.md"
-	case model.AgentCodeBuddy:
+	case model.AgentWorkBuddy:
 		return "codebuddy/orchestrator.md"
 	case model.AgentGeminiCLI:
 		return "gemini/orchestrator.md"
