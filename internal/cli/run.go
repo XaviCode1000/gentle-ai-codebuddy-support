@@ -235,7 +235,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 		return InstallResult{}, err
 	}
 	piBackgroundProjection := preparePiBackgroundProjection(homeDir, &piBackground, containsAgent(resolved.Agents, model.AgentPi))
-	codebuddyBackground, err := resolveCodeBuddyBackgroundCLI(flags.CodeBuddyBackgroundSubagentsSet, flags.CodeBuddyBackgroundSubagents)
+	workbuddyBackground, err := resolveWorkBuddyBackgroundCLI(flags.WorkBuddyBackgroundSubagentsSet, flags.WorkBuddyBackgroundSubagents)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -300,7 +300,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 	}
 	runtime.background = background
 	runtime.backgroundActivation = backgroundActivation
-	runtime.codebuddyBackground = codebuddyBackground
+	runtime.workbuddyBackground = workbuddyBackground
 	runtime.runtimeReady = backgroundActivation != nil && backgroundActivation.Capability().Ready()
 	runtime.piBackgroundProjection = piBackgroundProjection
 	runtime.piExcludedPackages = prepared.piExcludedPackages
@@ -790,9 +790,9 @@ type installRuntime struct {
 	runtimeReady         bool
 	backgroundActivation *opencodeactivation.ActivationPlan
 
-	// codebuddyBackground is the managed background-delegation policy for the
-	// CodeBuddy orchestrator agent; nil means the step defaults to enabled.
-	codebuddyBackground *bool
+	// workbuddyBackground is the managed background-delegation policy for the
+	// WorkBuddy orchestrator agent; nil means the step defaults to enabled.
+	workbuddyBackground *bool
 
 	piBackgroundProjection *piBackgroundProjectionPlan
 	piExcludedPackages     []string
@@ -1053,7 +1053,7 @@ func (r *installRuntime) stagePlan() pipeline.StagePlan {
 			claudeModels:        r.selection.ClaudeModelAssignments,
 			claudePhases:        r.selection.ClaudePhaseAssignments,
 			backgroundPolicy:    r.backgroundActivation != nil && r.backgroundActivation.Capability().Ready() && r.background.Effective == model.OpenCodeBackgroundOn,
-			codebuddyBackground: r.codebuddyBackground,
+			workbuddyBackground: r.workbuddyBackground,
 			legacySDD:           false,
 			id:                  "agent-guidance:" + string(agent),
 			agent:               agent,
@@ -2035,9 +2035,9 @@ type agentRoutingGuidanceStep struct {
 	claudePhases     map[string]model.ClaudePhaseAssignment
 	backgroundPolicy bool
 
-	// codebuddyBackground is the managed background-delegation policy for the
-	// CodeBuddy orchestrator agent; nil makes the step default to enabled.
-	codebuddyBackground *bool
+	// workbuddyBackground is the managed background-delegation policy for the
+	// WorkBuddy orchestrator agent; nil makes the step default to enabled.
+	workbuddyBackground *bool
 	legacySDD           bool
 	promptOnly          bool // refresh prompt guidance only, installing no hooks
 	id                  string
@@ -2073,14 +2073,14 @@ func (s agentRoutingGuidanceStep) Run() error {
 		return s.applyGuidance(adapter, options)
 	}
 
-	// Claude and CodeBuddy both load global and project settings (CodeBuddy's
+	// Claude and WorkBuddy both load global and project settings (WorkBuddy's
 	// default setting sources are user,project,local). Keep their hooks within
 	// the selected scope without changing Codex's home-level hook delivery;
 	// the codebuddy installers defer to user-level coverage when it already
 	// manages the same families, because their baked machine-local paths make
 	// workspace copies redundant duplicates the host would run twice.
 	hookRoot := s.homeDir
-	if adapter.Agent() == model.AgentClaudeCode || adapter.Agent() == model.AgentCodeBuddy {
+	if adapter.Agent() == model.AgentClaudeCode || adapter.Agent() == model.AgentWorkBuddy {
 		hookRoot = ResolveAgentConfigDir(s.scope, s.homeDir, s.workspaceDir)
 	}
 	retainedHooks, err := agenthooks.InstallRetainedClaudeHooks(hookRoot, adapter)
@@ -2198,19 +2198,19 @@ func (s agentRoutingGuidanceStep) applyGuidance(adapter agents.Adapter, options 
 		}
 		s.recordChanged(policy)
 	}
-	if s.agent == model.AgentCodeBuddy {
+	if s.agent == model.AgentWorkBuddy {
 		orchestratorAgent, ok := adapter.(interface{ OrchestratorAgentFile(string) string })
 		if !ok {
-			// refusal:by-design human-authority: the CodeBuddy adapter is contractually required to expose OrchestratorAgentFile; a missing method is a code defect a developer must fix, not a state the operator can resolve at runtime.
-			return fmt.Errorf("CodeBuddy adapter exposes no orchestrator agent path")
+			// refusal:by-design human-authority: the WorkBuddy adapter is contractually required to expose OrchestratorAgentFile; a missing method is a code defect a developer must fix, not a state the operator can resolve at runtime.
+			return fmt.Errorf("WorkBuddy adapter exposes no orchestrator agent path")
 		}
 		// An absent intent (nil) defaults to enabled: background delegation is
-		// the desired out-of-the-box behavior for CodeBuddy, so a plain install
+		// the desired out-of-the-box behavior for WorkBuddy, so a plain install
 		// or sync turns it on unless the user explicitly opted out with =off.
-		enabled := s.codebuddyBackground == nil || *s.codebuddyBackground
-		policy, err := agentguidance.ApplyCodeBuddyBackgroundPolicy(orchestratorAgent.OrchestratorAgentFile(targetDir), enabled)
+		enabled := s.workbuddyBackground == nil || *s.workbuddyBackground
+		policy, err := agentguidance.ApplyWorkBuddyBackgroundPolicy(orchestratorAgent.OrchestratorAgentFile(targetDir), enabled)
 		if err != nil {
-			return fmt.Errorf("apply CodeBuddy background policy: %w", err)
+			return fmt.Errorf("apply WorkBuddy background policy: %w", err)
 		}
 		s.recordChanged(policy)
 	}
@@ -4440,9 +4440,9 @@ func componentPathsWithWorkspaceScoped(homeDir, workspaceDir string, scope Insta
 					paths = append(paths, p)
 				}
 			case model.StrategyMCPConfigFile:
-				// CodeBuddy project scope loads MCP servers from
+				// WorkBuddy project scope loads MCP servers from
 				// <project-root>/.mcp.json, not .codebuddy/.mcp.json.
-				if adapter.Agent() == model.AgentCodeBuddy && targetDir != homeDir {
+				if adapter.Agent() == model.AgentWorkBuddy && targetDir != homeDir {
 					paths = append(paths, filepath.Join(targetDir, ".mcp.json"))
 					break
 				}
@@ -4554,9 +4554,9 @@ func componentPathsWithWorkspaceScoped(homeDir, workspaceDir string, scope Insta
 					paths = append(paths, p)
 				}
 			case model.StrategyMCPConfigFile:
-				// CodeBuddy project scope loads MCP servers from
+				// WorkBuddy project scope loads MCP servers from
 				// <project-root>/.mcp.json, not .codebuddy/.mcp.json.
-				if adapter.Agent() == model.AgentCodeBuddy && targetDir != homeDir {
+				if adapter.Agent() == model.AgentWorkBuddy && targetDir != homeDir {
 					paths = append(paths, filepath.Join(targetDir, ".mcp.json"))
 					break
 				}

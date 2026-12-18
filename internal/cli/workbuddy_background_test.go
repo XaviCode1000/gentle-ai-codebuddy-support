@@ -12,7 +12,7 @@ import (
 
 func boolPtr(v bool) *bool { return &v }
 
-func TestAgentRoutingGuidanceStepCodeBuddyBackgroundPolicy(t *testing.T) {
+func TestAgentRoutingGuidanceStepWorkBuddyBackgroundPolicy(t *testing.T) {
 	home := t.TempDir()
 	workspace := t.TempDir()
 	agentPath := filepath.Join(workspace, ".codebuddy", "agents", "gentle-ai-orchestrator.md")
@@ -21,11 +21,11 @@ func TestAgentRoutingGuidanceStepCodeBuddyBackgroundPolicy(t *testing.T) {
 		t.Helper()
 		step := agentRoutingGuidanceStep{
 			id:                  "agent-guidance:codebuddy",
-			agent:               model.AgentCodeBuddy,
+			agent:               model.AgentWorkBuddy,
 			homeDir:             home,
 			workspaceDir:        workspace,
 			scope:               ScopeWorkspace,
-			codebuddyBackground: enabled,
+			workbuddyBackground: enabled,
 		}
 		if err := step.Run(); err != nil {
 			t.Fatalf("step.Run() error = %v", err)
@@ -75,49 +75,77 @@ func TestAgentRoutingGuidanceStepCodeBuddyBackgroundPolicy(t *testing.T) {
 	}
 }
 
-func TestParseInstallFlagsCodeBuddyBackground(t *testing.T) {
-	flags, err := ParseInstallFlags([]string{"--codebuddy-background-subagents=on"})
+func TestParseInstallFlagsWorkBuddyBackground(t *testing.T) {
+	flags, err := ParseInstallFlags([]string{"--workbuddy-background-subagents=on"})
 	if err != nil {
 		t.Fatalf("ParseInstallFlags() error = %v", err)
 	}
-	if !flags.CodeBuddyBackgroundSubagentsSet || flags.CodeBuddyBackgroundSubagents != "on" {
+	if !flags.WorkBuddyBackgroundSubagentsSet || flags.WorkBuddyBackgroundSubagents != "on" {
 		t.Fatalf("parsed flags = %#v", flags)
+	}
+
+	legacy, err := ParseInstallFlags([]string{"--codebuddy-background-subagents=off"})
+	if err != nil {
+		t.Fatalf("legacy ParseInstallFlags() error = %v", err)
+	}
+	if !legacy.WorkBuddyBackgroundSubagentsSet || legacy.WorkBuddyBackgroundSubagents != "off" {
+		t.Fatalf("legacy parsed flags = %#v", legacy)
 	}
 
 	var help strings.Builder
 	PrintInstallHelp(&help)
-	if !strings.Contains(help.String(), "--codebuddy-background-subagents=on|off") || !strings.Contains(help.String(), CodeBuddyBackgroundSubagentsEnv) {
+	if !strings.Contains(help.String(), "--workbuddy-background-subagents=on|off") || !strings.Contains(help.String(), WorkBuddyBackgroundSubagentsEnv) {
 		t.Fatalf("install help does not document the flag:\n%s", help.String())
 	}
+	if !strings.Contains(help.String(), "--codebuddy-background-subagents") || !strings.Contains(help.String(), LegacyCodeBuddyBackgroundSubagentsEnv) {
+		t.Fatalf("install help does not document the legacy alias:\n%s", help.String())
+	}
 
-	if _, err := ParseInstallFlags([]string{"--codebuddy-background-subagents=maybe"}); err != nil {
+	if _, err := ParseInstallFlags([]string{"--workbuddy-background-subagents=maybe"}); err != nil {
 		t.Fatalf("parse accepts any string; resolution must reject it, got %v", err)
 	}
-	if _, err := resolveCodeBuddyBackgroundCLI(true, "maybe"); err == nil {
+	if _, err := ParseInstallFlags([]string{"--codebuddy-background-subagents=maybe"}); err != nil {
+		t.Fatalf("legacy parse accepts any string; resolution must reject it, got %v", err)
+	}
+	if _, err := resolveWorkBuddyBackgroundCLI(true, "maybe"); err == nil {
 		t.Fatal("expected an error for an invalid intent")
 	}
 }
 
-func TestResolveCodeBuddyBackgroundPrecedence(t *testing.T) {
-	t.Setenv(CodeBuddyBackgroundSubagentsEnv, "on")
-	got, err := resolveCodeBuddyBackgroundCLI(false, "")
+func TestResolveWorkBuddyBackgroundPrecedence(t *testing.T) {
+	t.Setenv(WorkBuddyBackgroundSubagentsEnv, "on")
+	got, err := resolveWorkBuddyBackgroundCLI(false, "")
 	if err != nil || got == nil || !*got {
 		t.Fatalf("environment resolution = %v, %v", got, err)
 	}
 
-	got, err = resolveCodeBuddyBackgroundCLI(true, "off")
+	got, err = resolveWorkBuddyBackgroundCLI(true, "off")
 	if err != nil || got == nil || *got {
 		t.Fatalf("CLI must outrank the environment: %v, %v", got, err)
 	}
 
-	t.Setenv(CodeBuddyBackgroundSubagentsEnv, "")
-	got, err = resolveCodeBuddyBackgroundCLI(false, "")
+	t.Setenv(WorkBuddyBackgroundSubagentsEnv, "")
+	t.Setenv(LegacyCodeBuddyBackgroundSubagentsEnv, "on")
+	got, err = resolveWorkBuddyBackgroundCLI(false, "")
+	if err != nil || got == nil || !*got {
+		t.Fatalf("legacy environment fallback = %v, %v", got, err)
+	}
+
+	t.Setenv(WorkBuddyBackgroundSubagentsEnv, "off")
+	got, err = resolveWorkBuddyBackgroundCLI(false, "")
+	if err != nil || got == nil || *got {
+		t.Fatalf("canonical environment must outrank the legacy variable: %v, %v", got, err)
+	}
+
+	t.Setenv(WorkBuddyBackgroundSubagentsEnv, "")
+	t.Setenv(LegacyCodeBuddyBackgroundSubagentsEnv, "")
+	got, err = resolveWorkBuddyBackgroundCLI(false, "")
 	if err != nil || got != nil {
 		t.Fatalf("unset intent must stay nil: %v, %v", got, err)
 	}
 }
 
-func TestRunInstallCodeBuddyBackgroundFlag(t *testing.T) {
+func TestRunInstallWorkBuddyBackgroundFlag(t *testing.T) {
 	home := t.TempDir()
 	workspace := t.TempDir()
 

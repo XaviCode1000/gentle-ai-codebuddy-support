@@ -466,14 +466,14 @@ func requireModuleIsIncluded(adapter agents.Adapter, agent model.AgentID, target
 	return nil
 }
 
-// orchestratorAgentDescription is the description CodeBuddy requires on every
+// orchestratorAgentDescription is the description WorkBuddy requires on every
 // agent definition. It is static so a reinstall produces byte-identical output.
 const orchestratorAgentDescription = "Gentle AI ODD orchestrator (Agent Teams Lite), managed by gentle-ai."
 
 // injectOrchestratorAgent delivers the orchestrator as the runtime's managed
 // main agent and selects it in settings.
 //
-// CodeBuddy rejects any memory file above 40,000 characters outright, which
+// WorkBuddy rejects any memory file above 40,000 characters outright, which
 // silently dropped the whole orchestrator and routing block (and, with it,
 // delegation). Agent definitions carry no such cap and are applied to the main
 // thread through the settings `agent` key, so the same rendered content reaches
@@ -485,7 +485,7 @@ func injectOrchestratorAgent(delivery routingDelivery, merge guidanceMerge) (Res
 
 	body := strings.TrimSpace(merge(""))
 	// disable-model-invocation keeps the orchestrator out of the model's
-	// Agent-tool candidate list: CodeBuddy treats every agents/ file as
+	// Agent-tool candidate list: WorkBuddy treats every agents/ file as
 	// dispatchable, and the main thread binds through settings.agent without
 	// consulting that list, so the flag removes only the role confusion of
 	// the orchestrator dispatching itself as a subagent.

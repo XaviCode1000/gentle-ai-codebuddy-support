@@ -1053,7 +1053,7 @@ func TestComponentPathsPermissionsWorkspaceUsesProjectSettings(t *testing.T) {
 	workspace := t.TempDir()
 	adapters := resolveAdapters([]model.AgentID{
 		model.AgentClaudeCode,
-		model.AgentCodeBuddy,
+		model.AgentWorkBuddy,
 	})
 
 	paths := componentPathsWithWorkspaceScoped(home, workspace, ScopeWorkspace, model.Selection{}, adapters, model.ComponentPermission)
