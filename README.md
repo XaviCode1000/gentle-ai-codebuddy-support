@@ -110,7 +110,8 @@ https://github.com/user-attachments/assets/6d2bc422-a4dd-4ecf-a04b-fcd3bea7fea9
 <strong><a href="docs/agents.md#windsurf">Windsurf</a></strong> ·
 <strong><a href="docs/agents.md#openclaw">OpenClaw</a></strong> ·
 <strong><a href="docs/agents.md#trae">Trae</a></strong> ·
-<strong><a href="docs/agents.md#conductor">Conductor</a></strong>
+<strong><a href="docs/agents.md#conductor">Conductor</a></strong> ·
+<strong><a href="docs/agents.md#workbuddy">WorkBuddy Code</a></strong>
 
 <sub>17 integrations · native configuration · <a href="docs/agents.md">compare capabilities →</a></sub>
 
