@@ -27,7 +27,7 @@ func reviewProviderAdapter(role string, agent model.AgentID, lens ...string) (re
 	if err != nil {
 		return nil, err
 	}
-	if agent != model.AgentClaudeCode && agent != model.AgentCodeBuddy && agent != model.AgentCodex {
+	if agent != model.AgentClaudeCode && agent != model.AgentWorkBuddy && agent != model.AgentCodex {
 		return adapter, nil
 	}
 	key := ""
@@ -51,10 +51,10 @@ func reviewProviderAdapter(role string, agent model.AgentID, lens ...string) (re
 		claude.Model = assignment.Model
 		claude.Effort = assignment.Effort
 	}
-	if codebuddy, ok := adapter.(*reviewerprovider.CodeBuddyAdapter); ok {
+	if workbuddy, ok := adapter.(*reviewerprovider.WorkBuddyAdapter); ok {
 		assignment := savedClaudeReviewAssignment(key)
-		codebuddy.Model = assignment.Model
-		codebuddy.Effort = assignment.Effort
+		workbuddy.Model = assignment.Model
+		workbuddy.Effort = assignment.Effort
 	}
 	if codex, ok := adapter.(*reviewerprovider.CodexAdapter); ok {
 		codex.Model = savedCodexReviewModel(key)
@@ -121,8 +121,8 @@ var reviewProviderAdapterFor = func(contract reviewerprovider.Contract, agent mo
 	switch agent {
 	case model.AgentClaudeCode:
 		return reviewerprovider.NewClaudeAdapter(), nil
-	case model.AgentCodeBuddy:
-		return reviewerprovider.NewCodeBuddyAdapter(), nil
+	case model.AgentWorkBuddy:
+		return reviewerprovider.NewWorkBuddyAdapter(), nil
 	case model.AgentCodex:
 		return reviewerprovider.NewCodexAdapter(), nil
 	case model.AgentOpenCode:

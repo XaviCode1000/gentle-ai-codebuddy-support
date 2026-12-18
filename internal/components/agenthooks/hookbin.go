@@ -9,6 +9,12 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
+// legacyCodeBuddyReviewStopHookCommand is the pre-rename stop-hook invocation
+// baked into existing settings.json files. It stays a managed body so an
+// install or sync retires it, while the stop-hook flag still accepts the
+// legacy runtime identity through model.NormalizeAgentID.
+const legacyCodeBuddyReviewStopHookCommand = "review stop-hook --agent codebuddy"
+
 // managedHookInvocationBodies are the gentle-ai argument strings installed hook
 // commands are built from, independent of the binary token in front of them.
 // A hook command is recognized by its invocation, so upgrades can retire hooks
@@ -20,7 +26,8 @@ var managedHookInvocationBodies = []string{
 	`skill-registry refresh --quiet --no-gitignore --cwd "${CLAUDE_PROJECT_DIR:-$PWD}" || true`,
 	`skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true`,
 	"review stop-hook --agent " + string(model.AgentClaudeCode),
-	"review stop-hook --agent " + string(model.AgentCodeBuddy),
+	"review stop-hook --agent " + string(model.AgentWorkBuddy),
+	legacyCodeBuddyReviewStopHookCommand,
 	"telemetry runtime claude --json",
 	"telemetry runtime codebuddy --json",
 	"telemetry runtime codex --json",
@@ -105,7 +112,7 @@ func hookCommandToken(binary string) string {
 }
 
 // userLevelManagesFamilies reports which of the given hook families are
-// already managed by the decoded user-level settings document. CodeBuddy loads
+// already managed by the decoded user-level settings document. WorkBuddy loads
 // user and project settings, so hooks managed at the user level make
 // workspace-scope copies redundant duplicates that the host would execute
 // twice.

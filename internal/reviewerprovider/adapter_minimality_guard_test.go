@@ -20,7 +20,7 @@ import (
 // boundary, rather than relying on a filename glob that silently grows scope.
 var reviewerAdapterImplementations = map[string]string{
 	"claude_adapter.go":    "ClaudeAdapter",
-	"codebuddy_adapter.go": "CodeBuddyAdapter",
+	"workbuddy_adapter.go": "WorkBuddyAdapter",
 	"codex_adapter.go":     "CodexAdapter",
 }
 

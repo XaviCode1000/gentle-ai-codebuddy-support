@@ -11,12 +11,12 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
-// TestCodeBuddyAdapterRunsIsolatedReviewer pins the fresh-reviewer boundary:
+// TestWorkBuddyAdapterRunsIsolatedReviewer pins the fresh-reviewer boundary:
 // the adapter shells out to the codebuddy binary with the strict flags, pins an
 // explicit ephemeral --port (so concurrent captures never collide on the
 // remembered web-ui port), delivers the prompt through stdin, and returns
 // stdout untouched.
-func TestCodeBuddyAdapterRunsIsolatedReviewer(t *testing.T) {
+func TestWorkBuddyAdapterRunsIsolatedReviewer(t *testing.T) {
 	record := filepath.Join(t.TempDir(), "args.txt")
 	stdinFile := filepath.Join(t.TempDir(), "stdin.txt")
 	script := filepath.Join(t.TempDir(), "codebuddy")
@@ -26,7 +26,7 @@ func TestCodeBuddyAdapterRunsIsolatedReviewer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	adapter := NewCodeBuddyAdapter()
+	adapter := NewWorkBuddyAdapter()
 	adapter.LookPath = func(string) (string, error) { return script, nil }
 	adapter.listenPort = func() (int, func(), error) { return 43210, func() {}, nil }
 
@@ -60,9 +60,9 @@ func TestCodeBuddyAdapterRunsIsolatedReviewer(t *testing.T) {
 	}
 }
 
-// TestCodeBuddyAdapterReservesUniquePort confirms the default port reservation
+// TestWorkBuddyAdapterReservesUniquePort confirms the default port reservation
 // yields a bindable port and a release that frees it.
-func TestCodeBuddyAdapterReservesUniquePort(t *testing.T) {
+func TestWorkBuddyAdapterReservesUniquePort(t *testing.T) {
 	port, release, err := reserveEphemeralPort()
 	if err != nil {
 		t.Fatalf("reserveEphemeralPort() error = %v", err)
@@ -73,22 +73,22 @@ func TestCodeBuddyAdapterReservesUniquePort(t *testing.T) {
 	release()
 }
 
-// TestCodeBuddyAdapterTransportUnavailable pins the fail-closed answer when the
+// TestWorkBuddyAdapterTransportUnavailable pins the fail-closed answer when the
 // binary is absent.
-func TestCodeBuddyAdapterTransportUnavailable(t *testing.T) {
-	adapter := NewCodeBuddyAdapter()
+func TestWorkBuddyAdapterTransportUnavailable(t *testing.T) {
+	adapter := NewWorkBuddyAdapter()
 	adapter.LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
 	if _, err := adapter.Review(context.Background(), NewInvocation([]byte("x"))); err == nil {
 		t.Fatal("Review() error = nil, want transport-unavailable error")
 	}
 }
 
-// TestCapturesInProcessIncludesCodeBuddy pins the transport classification.
-func TestCapturesInProcessIncludesCodeBuddy(t *testing.T) {
-	if !CapturesInProcess(model.AgentCodeBuddy) {
+// TestCapturesInProcessIncludesWorkBuddy pins the transport classification.
+func TestCapturesInProcessIncludesWorkBuddy(t *testing.T) {
+	if !CapturesInProcess(model.AgentWorkBuddy) {
 		t.Fatal("CapturesInProcess(codebuddy) = false, want true")
 	}
-	if !RegisteredRuntime(model.AgentCodeBuddy) {
+	if !RegisteredRuntime(model.AgentWorkBuddy) {
 		t.Fatal("RegisteredRuntime(codebuddy) = false, want true")
 	}
 }
