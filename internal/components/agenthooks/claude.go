@@ -3,16 +3,34 @@ package agenthooks
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
-// InstallRetainedClaudeHooks installs review and telemetry hooks independently of SDD.
+// InstallRetainedClaudeHooks installs review and telemetry hooks independently
+// of SDD. It serves Claude Code and CodeBuddy Code: both read the same hooks
+// shape from settings.json, with one schema difference — CodeBuddy's async
+// hooks take an `asyncTimeout` key where Claude takes `timeout`.
+//
+// CodeBuddy commands bake the binary token resolved by HookBinaryFor, so the
+// hooks reach the gentle-ai build that carried the installed agent support
+// even when a PATH lookup would resolve to an older global install. Claude
+// keeps plain PATH resolution.
 func InstallRetainedClaudeHooks(homeDir string, adapter agents.Adapter) (Result, error) {
-	if adapter.Agent() != model.AgentClaudeCode {
+	return installRetainedClaudeHooks(homeDir, adapter, HookBinaryFor(runtime.GOOS), userLevelSettingsPath(adapter))
+}
+
+func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, userSettingsPath string) (Result, error) {
+	agent := adapter.Agent()
+	if agent != model.AgentClaudeCode && agent != model.AgentCodeBuddy {
 		return Result{}, nil
+	}
+	asyncTimeoutKey := "timeout"
+	if agent == model.AgentCodeBuddy {
+		asyncTimeoutKey = "asyncTimeout"
 	}
 	path := adapter.SettingsPath(homeDir)
 	if path == "" {
@@ -43,19 +61,75 @@ func InstallRetainedClaudeHooks(homeDir string, adapter agents.Adapter) (Result,
 	if !ok {
 		hooks = map[string]any{}
 	}
-	command := fmt.Sprintf("gentle-ai review stop-hook --agent %s", adapter.Agent())
+	telemetryRuntime := "claude"
+	binaryToken := "gentle-ai"
+	if agent == model.AgentCodeBuddy {
+		telemetryRuntime = "codebuddy"
+		binaryToken = hookCommandToken(binary)
+	}
+	command := binaryToken + " review stop-hook --agent " + string(agent)
+	telemetryCommand := binaryToken + " telemetry runtime " + telemetryRuntime + " --json"
+	// CodeBuddy loads user and project settings, so when the user level
+	// already manages a family the workspace copy is a duplicate the host
+	// would execute twice: defer to the user level and clean the workspace
+	// copy instead of writing a new one. Claude keeps per-scope hooks because
+	// its plain-name commands are portable across machines.
+	covered := map[string]bool{}
+	if agent == model.AgentCodeBuddy && userSettingsPath != "" && !sameCleanPath(path, userSettingsPath) {
+		if userData, readErr := os.ReadFile(userSettingsPath); readErr == nil {
+			if userRoot, decodeErr := decodeHookSettings(userData); decodeErr == nil {
+				covered = userLevelManagesFamilies(userRoot, []string{"review", "telemetry"})
+			}
+		}
+	}
 	entries := []struct {
 		key, matcher, command string
 		timeout               int
 		async                 bool
+		family                string
 	}{
-		{"Stop", "", command, 60, false},
-		{"SessionStart", "startup|resume|clear|compact", command, 30, false},
-		{"SubagentStop", "", "gentle-ai telemetry runtime claude --json", 5, true},
-		{"Stop", "", "gentle-ai telemetry runtime claude --json", 5, true},
+		{"Stop", "", command, 60, false, "review"},
+		{"SessionStart", "startup|resume|clear|compact", command, 30, false, "review"},
+		{"SubagentStop", "", telemetryCommand, 5, true, "telemetry"},
+		{"Stop", "", telemetryCommand, 5, true, "telemetry"},
 	}
 	changed := false
+	if binaryToken != "gentle-ai" || len(covered) > 0 {
+		// Retire managed review and telemetry hooks this install should not
+		// keep: another binary token's copies, and — under user-level
+		// coverage — every workspace copy of a covered family.
+		canonical := map[string]bool{command: true, telemetryCommand: true}
+		for _, key := range []string{"Stop", "SessionStart", "SubagentStop"} {
+			list, _ := hooks[key].([]any)
+			kept, pruned := pruneHookCommands(list, func(cmd string) bool {
+				if cmd == "" {
+					return false
+				}
+				for family := range covered {
+					if IsManagedHookFamily(cmd, family) {
+						return true
+					}
+				}
+				if binaryToken == "gentle-ai" {
+					return false
+				}
+				return !canonical[cmd] &&
+					(IsManagedHookFamily(cmd, "review") || IsManagedHookFamily(cmd, "telemetry"))
+			})
+			if pruned {
+				if len(kept) == 0 {
+					delete(hooks, key)
+				} else {
+					hooks[key] = kept
+				}
+				changed = true
+			}
+		}
+	}
 	for _, e := range entries {
+		if covered[e.family] {
+			continue
+		}
 		raw, exists := hooks[e.key]
 		list, ok := raw.([]any)
 		if exists && !ok {
@@ -67,6 +141,9 @@ func InstallRetainedClaudeHooks(homeDir string, adapter agents.Adapter) (Result,
 		hook := map[string]any{"type": "command", "command": e.command, "timeout": e.timeout}
 		if e.async {
 			hook["async"] = true
+			// CodeBuddy's async protocol names the bound `asyncTimeout`; the
+			// generic `timeout` above is retained for Claude's schema.
+			hook[asyncTimeoutKey] = e.timeout
 		}
 		hooks[e.key] = append(list, map[string]any{"matcher": e.matcher, "hooks": []any{hook}})
 		changed = true

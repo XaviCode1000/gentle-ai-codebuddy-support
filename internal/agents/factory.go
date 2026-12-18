@@ -5,6 +5,7 @@ import (
 
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/antigravity"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/claude"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codebuddy"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codex"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/conductor"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/copilotcli"
@@ -42,6 +43,7 @@ var defaultAgentIDs = []model.AgentID{
 	model.AgentTrae,
 	model.AgentHermes,
 	model.AgentConductor,
+	model.AgentCodeBuddy,
 	model.AgentGitHubCopilotCLI,
 }
 
@@ -81,6 +83,8 @@ func NewAdapter(agent model.AgentID) (Adapter, error) {
 		return hermes.NewAdapter(), nil
 	case model.AgentConductor:
 		return conductor.NewAdapter(), nil
+	case model.AgentCodeBuddy:
+		return codebuddy.NewAdapter(), nil
 	case model.AgentGitHubCopilotCLI:
 		return copilotcli.NewAdapter(), nil
 	default:

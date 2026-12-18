@@ -61,11 +61,14 @@ type SyncFlags struct {
 
 	PiBackgroundSubagents    string
 	PiBackgroundSubagentsSet bool
-	skillsSet                bool
-	sddModeSet               bool
-	strictTDDSet             bool
-	permissionsSet           bool
-	themeSet                 bool
+
+	CodeBuddyBackgroundSubagents    string
+	CodeBuddyBackgroundSubagentsSet bool
+	skillsSet                       bool
+	sddModeSet                      bool
+	strictTDDSet                    bool
+	permissionsSet                  bool
+	themeSet                        bool
 }
 
 // SyncResult holds the outcome of a sync execution.
@@ -195,6 +198,7 @@ func ParseSyncFlags(args []string) (SyncFlags, error) {
 	fs.StringVar(&opts.Scope, "scope", "", "sync scope: global (default) or workspace — env: GENTLE_AI_INSTALL_SCOPE")
 	fs.StringVar(&opts.OpenCodeBackgroundSubagents, "opencode-background-subagents", "", "--opencode-background-subagents=auto|on|off; env: GENTLE_AI_OPENCODE_BACKGROUND_SUBAGENTS; eligible versions use a managed launcher")
 	fs.StringVar(&opts.PiBackgroundSubagents, "pi-background-subagents", "", "--pi-background-subagents=auto|on|off; env: GENTLE_AI_PI_BACKGROUND_SUBAGENTS; the resolved policy is projected for gentle-pi")
+	fs.StringVar(&opts.CodeBuddyBackgroundSubagents, "codebuddy-background-subagents", "", "--codebuddy-background-subagents=on|off; env: GENTLE_AI_CODEBUDDY_BACKGROUND_SUBAGENTS; manages the orchestrator background-delegation policy")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview plan without executing")
 
 	if err := fs.Parse(args); err != nil {
@@ -225,6 +229,8 @@ func ParseSyncFlags(args []string) (SyncFlags, error) {
 			opts.OpenCodeBackgroundSubagentsSet = true
 		case "pi-background-subagents":
 			opts.PiBackgroundSubagentsSet = true
+		case "codebuddy-background-subagents":
+			opts.CodeBuddyBackgroundSubagentsSet = true
 		}
 	})
 
@@ -259,6 +265,8 @@ FLAGS
                                      auto inherits a saved on/off; with none saved, gentle-pi's default (on) applies and no file is written
                                      a saved off from before the default became on switches to on once; a later explicit off sticks
                                      only managed policy files are ever overwritten
+  --codebuddy-background-subagents=on|off
+                                     Add or remove the managed background-delegation policy in the CodeBuddy orchestrator agent; env: GENTLE_AI_CODEBUDDY_BACKGROUND_SUBAGENTS
   --dry-run                          Preview plan without executing
   --help, -h                         Show this help
 
@@ -478,6 +486,10 @@ type syncRuntime struct {
 	backgroundActivation *opencodeactivation.ActivationPlan
 	runtimeReady         bool
 
+	// codebuddyBackground is the managed background-delegation policy for the
+	// CodeBuddy orchestrator agent; nil makes the step default to enabled.
+	codebuddyBackground *bool
+
 	piBackgroundProjection *piBackgroundProjectionPlan
 }
 
@@ -632,20 +644,21 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 			continue
 		}
 		apply = append(apply, agentRoutingGuidanceStep{
-			codexPhaseModels: r.selection.CodexPhaseModelAssignments,
-			codexEfforts:     r.selection.CodexModelAssignments,
-			codexCarrils:     r.selection.CodexCarrilModelAssignments,
-			claudeModels:     r.selection.ClaudeModelAssignments,
-			claudePhases:     r.selection.ClaudePhaseAssignments,
-			backgroundPolicy: r.backgroundPolicy,
-			legacySDD:        false,
-			promptOnly:       r.scope == ScopeWorkspace && agent == model.AgentClaudeCode,
-			id:               "sync:agent-guidance:" + string(agent),
-			agent:            agent,
-			homeDir:          r.homeDir,
-			workspaceDir:     r.workspaceDir,
-			scope:            r.scope,
-			changedFiles:     &r.changedFiles,
+			codexPhaseModels:    r.selection.CodexPhaseModelAssignments,
+			codexEfforts:        r.selection.CodexModelAssignments,
+			codexCarrils:        r.selection.CodexCarrilModelAssignments,
+			claudeModels:        r.selection.ClaudeModelAssignments,
+			claudePhases:        r.selection.ClaudePhaseAssignments,
+			backgroundPolicy:    r.backgroundPolicy,
+			codebuddyBackground: r.codebuddyBackground,
+			legacySDD:           false,
+			promptOnly:          r.scope == ScopeWorkspace && agent == model.AgentClaudeCode,
+			id:                  "sync:agent-guidance:" + string(agent),
+			agent:               agent,
+			homeDir:             r.homeDir,
+			workspaceDir:        r.workspaceDir,
+			scope:               r.scope,
+			changedFiles:        &r.changedFiles,
 		})
 	}
 
@@ -1031,7 +1044,7 @@ func workspaceRoutingGuidanceGlobalOnly(agent model.AgentID) bool {
 		return true
 	}
 	switch agent {
-	case model.AgentPi, model.AgentClaudeCode, model.AgentCodex:
+	case model.AgentPi, model.AgentClaudeCode, model.AgentCodeBuddy, model.AgentCodex:
 		return true
 	}
 	return false
@@ -1611,12 +1624,13 @@ func (s componentSyncStep) Run() error {
 	case model.ComponentPermission:
 		// Opt-in only — reached when --include-permissions is set.
 		for _, adapter := range adapters {
+			targetDir := componentInjectionDirScoped(s.homeDir, s.workspaceDir, s.scope, adapter)
 			var res permissions.InjectionResult
 			var err error
 			if adapter.Agent() == model.AgentOpenCode {
 				res, err = permissions.InjectAtPath(syncOpenCodeSettingsPath(s.homeDir, s.workspaceDir, s.scope, adapter), adapter)
 			} else {
-				res, err = permissions.Inject(s.homeDir, adapter)
+				res, err = permissions.Inject(targetDir, adapter)
 			}
 			if err != nil {
 				return fmt.Errorf("sync permissions for %q: %w", adapter.Agent(), err)
@@ -2058,13 +2072,13 @@ func runSyncWithSelectionScopeAfterSkip(homeDir string, selection model.Selectio
 	if scope == ScopeGlobal {
 		preparePiBackgroundProjection(homeDir, &piBackground, containsAgent(selection.Agents, model.AgentPi))
 	}
-	return runSyncWithSelectionScope(homeDir, selection, scope, persistedState, persistedStateErr, background, piBackground)
+	return runSyncWithSelectionScope(homeDir, selection, scope, persistedState, persistedStateErr, background, piBackground, nil)
 }
 
 var syncStagePlan = func(runtime *syncRuntime) pipeline.StagePlan { return runtime.stagePlan() }
 var compareChangedSyncFiles = changedSyncFiles
 
-func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope InstallScope, persistedState state.InstallState, persistedStateErr error, background OpenCodeBackgroundResolution, piBackground PiBackgroundResolution) (SyncResult, error) {
+func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope InstallScope, persistedState state.InstallState, persistedStateErr error, background OpenCodeBackgroundResolution, piBackground PiBackgroundResolution, codebuddyBackground *bool) (SyncResult, error) {
 	agentIDs := selection.Agents
 	// The caller's preflight snapshot and its read error drive this sync, so
 	// background plans and persona resolve from one read (#1677). The alias
@@ -2129,6 +2143,7 @@ func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope 
 		rt.backgroundPolicy = background.Effective == model.OpenCodeBackgroundOn
 	}
 	rt.piBackgroundProjection = piBackground.projectionPlan
+	rt.codebuddyBackground = codebuddyBackground
 
 	stagePlan := syncStagePlan(rt)
 	result.Plan = stagePlan
@@ -2336,6 +2351,10 @@ func RunSync(args []string) (SyncResult, error) {
 	if err != nil {
 		return SyncResult{Agents: agentIDs, Selection: selection}, err
 	}
+	codebuddyBackground, err := resolveCodeBuddyBackgroundCLI(flags.CodeBuddyBackgroundSubagentsSet, flags.CodeBuddyBackgroundSubagents)
+	if err != nil {
+		return SyncResult{Agents: agentIDs, Selection: selection}, err
+	}
 	RestorePersistedSelection(&selection, persistedState, flags)
 	restoreCodexServiceTier(&selection, persistedState)
 	restorePersistedCommunityTools(homeDir, &selection, persistedState)
@@ -2433,6 +2452,7 @@ func RunSync(args []string) (SyncResult, error) {
 		}
 		defer rt.state.cleanupCompatibilityTransaction()
 		defer rt.state.cleanupRollbackSnapshot()
+		rt.codebuddyBackground = codebuddyBackground
 		if scope == ScopeGlobal {
 			backgroundActivation, activationErr := prepareOpenCodeBackgroundActivation(homeDir, &background, containsAgent(agentIDs, model.AgentOpenCode))
 			if activationErr != nil {
@@ -2480,7 +2500,7 @@ func RunSync(args []string) (SyncResult, error) {
 		background.activationPlan = backgroundActivation
 		preparePiBackgroundProjection(homeDir, &piBackground, containsAgent(agentIDs, model.AgentPi))
 	}
-	result, err := runSyncWithSelectionScope(homeDir, selection, scope, persistedState, persistedStateErr, background, piBackground)
+	result, err := runSyncWithSelectionScope(homeDir, selection, scope, persistedState, persistedStateErr, background, piBackground, codebuddyBackground)
 	if err != nil {
 		return finishPartialSync(result, err, skipped)
 	}

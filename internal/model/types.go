@@ -72,6 +72,7 @@ const (
 	AgentTrae          AgentID = "trae-ide"
 	AgentHermes        AgentID = "hermes"
 	AgentConductor     AgentID = "conductor"
+	AgentCodeBuddy     AgentID = "codebuddy"
 )
 
 const AgentGitHubCopilotCLI AgentID = "github-copilot-cli"
