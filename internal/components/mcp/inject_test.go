@@ -16,7 +16,6 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/antigravity"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/claude"
-	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codebuddy"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codex"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/hermes"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/kilocode"
@@ -24,6 +23,7 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/openclaw"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/opencode"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/vscode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/workbuddy"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/system"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/versions"
@@ -101,7 +101,7 @@ func cursorAdapter(t *testing.T) agents.Adapter {
 
 func antigravityAdapter() agents.Adapter { return antigravity.NewAdapter() }
 func claudeAdapter() agents.Adapter      { return claude.NewAdapter() }
-func codebuddyAdapter() agents.Adapter   { return codebuddy.NewAdapter() }
+func codebuddyAdapter() agents.Adapter   { return workbuddy.NewAdapter() }
 func hermesAdapter() agents.Adapter      { return hermes.NewAdapter() }
 func kilocodeAdapter() agents.Adapter    { return kilocode.NewAdapter() }
 func kimiAdapter() agents.Adapter        { return kimi.NewAdapter() }
@@ -769,11 +769,11 @@ func TestInjectClaudeWorkspaceWritesMCPJSONAndIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON verifies that CodeBuddy
+// TestInjectWorkBuddyWorkspaceWritesProjectMCPJSON verifies that WorkBuddy
 // workspace scope (home != workspace) writes Context7 into <project-root>/.mcp.json
-// — the file CodeBuddy loads project-scoped MCP servers from — instead of the
-// inert <project>/.codebuddy/.mcp.json, which CodeBuddy never reads.
-func TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
+// — the file WorkBuddy loads project-scoped MCP servers from — instead of the
+// inert <project>/.codebuddy/.mcp.json, which WorkBuddy never reads.
+func TestInjectWorkBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
 	home := t.TempDir()
 	workspace := t.TempDir()
 	mcpPath := filepath.Join(workspace, ".mcp.json")
@@ -804,18 +804,22 @@ func TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
 	}
 }
 
-// TestInjectCodeBuddyUserScopeWritesCodeBuddyMCPJSON pins the user-scope path:
-// CodeBuddy reads ~/.codebuddy/.mcp.json, so home scope must keep using it.
-func TestInjectCodeBuddyUserScopeWritesCodeBuddyMCPJSON(t *testing.T) {
+// TestInjectWorkBuddyUserScopeWritesWorkBuddyMCPJSON pins the user-scope path:
+// WorkBuddy reads ~/.codebuddy/mcp.json, so home scope writes it and leaves the
+// pre-5.0 ~/.codebuddy/.mcp.json untouched.
+func TestInjectWorkBuddyUserScopeWritesWorkBuddyMCPJSON(t *testing.T) {
 	home := t.TempDir()
 
 	if _, err := Inject(home, home, codebuddyAdapter()); err != nil {
 		t.Fatalf("Inject() error = %v", err)
 	}
 
-	readMCPServersContext7Entry(t, filepath.Join(home, ".codebuddy", ".mcp.json"))
+	readMCPServersContext7Entry(t, filepath.Join(home, ".codebuddy", "mcp.json"))
 	if _, err := os.Stat(filepath.Join(home, ".mcp.json")); !os.IsNotExist(err) {
 		t.Fatalf("user scope must not write <home>/.mcp.json; stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codebuddy", ".mcp.json")); !os.IsNotExist(err) {
+		t.Fatalf("user scope must not write the legacy ~/.codebuddy/.mcp.json; stat err = %v", err)
 	}
 }
 

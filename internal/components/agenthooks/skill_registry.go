@@ -19,7 +19,7 @@ type Result struct {
 }
 
 // posixSkillRegistryCommand wraps a POSIX body in `sh -c` so it runs under a
-// guaranteed POSIX shell. Claude Code and CodeBuddy execute hook commands with
+// guaranteed POSIX shell. Claude Code and WorkBuddy execute hook commands with
 // the user's login shell, so a fish/zsh/csh user would otherwise hit a
 // "parameter expansion not supported" error on `"${VAR:-$PWD}"`. The single
 // quotes keep the body opaque to whatever shell the host uses to launch `sh`.
@@ -35,11 +35,11 @@ func claudeSkillRegistryCommand(platform string) string {
 	return posixSkillRegistryCommand("gentle-ai", "CLAUDE_PROJECT_DIR")
 }
 
-// codebuddySkillRegistryCommand mirrors the Claude hook, resolving the project
-// directory from CodeBuddy's own CODEBUDDY_PROJECT_DIR hook variable. On POSIX
+// workbuddySkillRegistryCommand mirrors the Claude hook, resolving the project
+// directory from WorkBuddy's own CODEBUDDY_PROJECT_DIR hook variable. On POSIX
 // hosts the binary token comes from the installing executable; Windows keeps
 // the plain name for the same portability reason as HookBinaryFor.
-func codebuddySkillRegistryCommand(platform, binary string) string {
+func workbuddySkillRegistryCommand(platform, binary string) string {
 	if platform == "windows" {
 		return `powershell -NoProfile -Command 'if (Test-Path env:CODEBUDDY_PROJECT_DIR) { $dir = $env:CODEBUDDY_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'`
 	}
@@ -87,10 +87,10 @@ func installSkillRegistry(homeDir string, adapter agents.Adapter, platform, bina
 		path = adapter.SettingsPath(homeDir)
 		event = "UserPromptSubmit"
 		command = claudeSkillRegistryCommand(platform)
-	case model.AgentCodeBuddy:
+	case model.AgentWorkBuddy:
 		path = adapter.SettingsPath(homeDir)
 		event = "UserPromptSubmit"
-		command = codebuddySkillRegistryCommand(platform, binary)
+		command = workbuddySkillRegistryCommand(platform, binary)
 	default:
 		return Result{}, nil
 	}
@@ -127,13 +127,13 @@ func installSkillRegistry(homeDir string, adapter agents.Adapter, platform, bina
 	}
 	// Retire stale managed skill-registry hooks so an upgrade never leaves an
 	// old-form hook beside the new one. Claude retires its exact prior
-	// literals. CodeBuddy retires every managed skill-registry invocation that
+	// literals. WorkBuddy retires every managed skill-registry invocation that
 	// is not the canonical command: its binary token can move between the
 	// plain name and different absolute paths across installs. Under
-	// user-level coverage every workspace copy goes: CodeBuddy loads user and
+	// user-level coverage every workspace copy goes: WorkBuddy loads user and
 	// project settings, so the copy would run twice.
 	coveredSkillRegistry := false
-	if adapter.Agent() == model.AgentCodeBuddy && userSettingsPath != "" && !sameCleanPath(path, userSettingsPath) {
+	if adapter.Agent() == model.AgentWorkBuddy && userSettingsPath != "" && !sameCleanPath(path, userSettingsPath) {
 		if userData, readErr := os.ReadFile(userSettingsPath); readErr == nil {
 			if userRoot, decodeErr := decodeHookSettings(userData); decodeErr == nil {
 				coveredSkillRegistry = userLevelManagesFamilies(userRoot, []string{"skill-registry"})["skill-registry"]
@@ -144,7 +144,7 @@ func installSkillRegistry(homeDir string, adapter agents.Adapter, platform, bina
 	if adapter.Agent() == model.AgentClaudeCode {
 		entries, pruned = pruneSkillRegistryHooks(entries, claudeRetiredSkillRegistryCommands)
 	}
-	if adapter.Agent() == model.AgentCodeBuddy {
+	if adapter.Agent() == model.AgentWorkBuddy {
 		entries, pruned = pruneHookCommands(entries, func(cmd string) bool {
 			if cmd == "" || !IsManagedHookFamily(cmd, "skill-registry") {
 				return false

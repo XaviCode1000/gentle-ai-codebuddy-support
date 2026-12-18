@@ -15,7 +15,7 @@ const fakeInstalledBinary = "/opt/tools/gentle-ai"
 
 func codeBuddyAdapter(t *testing.T) agents.Adapter {
 	t.Helper()
-	adapter, err := agents.NewAdapter(model.AgentCodeBuddy)
+	adapter, err := agents.NewAdapter(model.AgentWorkBuddy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +70,12 @@ func countCommand(commands []string, want string) int {
 	return count
 }
 
-// TestCodeBuddyHookCommandsBakeTheInstallingBinary pins that CodeBuddy hook
+// TestWorkBuddyHookCommandsBakeTheInstallingBinary pins that WorkBuddy hook
 // commands invoke the absolute binary that performed the install on POSIX
-// hosts, while Claude keeps plain PATH resolution and CodeBuddy on Windows
+// hosts, while Claude keeps plain PATH resolution and WorkBuddy on Windows
 // keeps the plain name (both shells there need per-shell call syntax).
-func TestCodeBuddyHookCommandsBakeTheInstallingBinary(t *testing.T) {
-	const review = `"` + fakeInstalledBinary + `" review stop-hook --agent codebuddy`
+func TestWorkBuddyHookCommandsBakeTheInstallingBinary(t *testing.T) {
+	const review = `"` + fakeInstalledBinary + `" review stop-hook --agent workbuddy`
 	const telemetry = `"` + fakeInstalledBinary + `" telemetry runtime codebuddy --json`
 	const skillRegistry = `sh -c '"` + fakeInstalledBinary + `" skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`
 
@@ -139,7 +139,7 @@ func TestCodeBuddyHookCommandsBakeTheInstallingBinary(t *testing.T) {
 		if strings.Contains(joined, fakeInstalledBinary) {
 			t.Fatalf("windows hooks must keep the plain name: %s", joined)
 		}
-		if !strings.Contains(joined, `gentle-ai review stop-hook --agent codebuddy`) {
+		if !strings.Contains(joined, `gentle-ai review stop-hook --agent workbuddy`) {
 			t.Fatalf("windows review hook missing: %s", joined)
 		}
 	})
@@ -151,9 +151,9 @@ func TestCodeBuddyHookCommandsBakeTheInstallingBinary(t *testing.T) {
 // wrote — and that foreign binaries are not managed.
 func TestManagedHookRecognitionCoversRecordedBinaryForms(t *testing.T) {
 	managed := []string{
-		"gentle-ai review stop-hook --agent codebuddy",
-		`"` + fakeInstalledBinary + `" review stop-hook --agent codebuddy`,
-		fakeInstalledBinary + ` review stop-hook --agent codebuddy`,
+		"gentle-ai review stop-hook --agent workbuddy",
+		`"` + fakeInstalledBinary + `" review stop-hook --agent workbuddy`,
+		fakeInstalledBinary + ` review stop-hook --agent workbuddy`,
 		`sh -c 'gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`,
 		`sh -c '"` + fakeInstalledBinary + `" skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`,
 		`sh -c '` + fakeInstalledBinary + ` skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`,
@@ -171,7 +171,7 @@ func TestManagedHookRecognitionCoversRecordedBinaryForms(t *testing.T) {
 		}
 	}
 	for _, foreign := range []string{
-		"/opt/other-tool review stop-hook --agent codebuddy",
+		"/opt/other-tool review stop-hook --agent workbuddy",
 		`sh -c '/opt/other-tool skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`,
 		"echo hello",
 	} {
@@ -182,7 +182,7 @@ func TestManagedHookRecognitionCoversRecordedBinaryForms(t *testing.T) {
 }
 
 // TestWorkspaceInstallDefersToUserLevelHookCoverage pins the unification rule:
-// a workspace-scope CodeBuddy install removes its managed hooks when the
+// a workspace-scope WorkBuddy install removes its managed hooks when the
 // user-level settings already manage the same families, touches nothing else,
 // leaves the user-level file byte-identical, and stays idempotent. Claude
 // keeps per-scope hooks because its plain-name commands are portable.
@@ -194,7 +194,7 @@ func TestWorkspaceInstallDefersToUserLevelHookCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	seed := `{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":` +
-		mustJSON(t, fakeInstalledBinary+` review stop-hook --agent codebuddy`) +
+		mustJSON(t, fakeInstalledBinary+` review stop-hook --agent workbuddy`) +
 		`},{"type":"command","command":` + mustJSON(t, fakeInstalledBinary+` telemetry runtime codebuddy --json`) +
 		`}]},{"matcher":"","hooks":[{"type":"command","command":"echo user keep"}]}],"UserPromptSubmit":[{"matcher":"","hooks":[{"type":"command","command":` +
 		mustJSON(t, `sh -c '`+fakeInstalledBinary+` skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`) +
@@ -292,17 +292,53 @@ func TestClaudeWorkspaceInstallKeepsPerScopeHooks(t *testing.T) {
 	}
 }
 
-// TestCodeBuddyRetainedHooksRetireBareCommands upgrades a settings file that a
-// path-unaware version installed: the plain-name review and telemetry hooks
-// are replaced by the baked-path forms, not accumulated beside them.
-func TestCodeBuddyRetainedHooksRetireBareCommands(t *testing.T) {
+// TestWorkBuddyPlainTokenInstallRetiresLegacyCodeBuddyStopHook pins the
+// plain-token install path (Windows keeps the plain binary name): a settings
+// file carrying the legacy codebuddy stop hook must lose it and gain the
+// single workbuddy hook, never keep both and run the review stop hook twice.
+func TestWorkBuddyPlainTokenInstallRetiresLegacyCodeBuddyStopHook(t *testing.T) {
 	adapter := codeBuddyAdapter(t)
 	home := t.TempDir()
 	path := adapter.SettingsPath(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	seed := `{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"gentle-ai review stop-hook --agent codebuddy","timeout":60},{"type":"command","command":"gentle-ai telemetry runtime codebuddy --json","async":true,"asyncTimeout":5}]}]}}`
+	const legacy = "gentle-ai review stop-hook --agent codebuddy"
+	const canonical = "gentle-ai review stop-hook --agent workbuddy"
+	seed := `{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"gentle-ai review stop-hook --agent codebuddy","timeout":60}]}],"SessionStart":[{"matcher":"startup|resume|clear|compact","hooks":[{"type":"command","command":"gentle-ai review stop-hook --agent codebuddy","timeout":30}]}]}}`
+	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := installRetainedClaudeHooks(home, adapter, "gentle-ai", "")
+	if err != nil || !result.Changed {
+		t.Fatalf("plain-token upgrade install: %+v %v", result, err)
+	}
+	commands := hookCommands(t, path)
+	for _, key := range []string{"Stop", "SessionStart"} {
+		if got := countCommand(commands[key], legacy); got != 0 {
+			t.Fatalf("%s retained legacy codebuddy hook: %v", key, commands[key])
+		}
+		if got := countCommand(commands[key], canonical); got != 1 {
+			t.Fatalf("%s workbuddy hook count = %d, want 1: %v", key, got, commands[key])
+		}
+	}
+	second, err := installRetainedClaudeHooks(home, adapter, "gentle-ai", "")
+	if err != nil || second.Changed {
+		t.Fatalf("second plain-token install not idempotent: %+v %v", second, err)
+	}
+}
+
+// TestWorkBuddyRetainedHooksRetireBareCommands upgrades a settings file that a
+// path-unaware version installed: the plain-name review and telemetry hooks
+// are replaced by the baked-path forms, not accumulated beside them.
+func TestWorkBuddyRetainedHooksRetireBareCommands(t *testing.T) {
+	adapter := codeBuddyAdapter(t)
+	home := t.TempDir()
+	path := adapter.SettingsPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := `{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"gentle-ai review stop-hook --agent workbuddy","timeout":60},{"type":"command","command":"gentle-ai telemetry runtime codebuddy --json","async":true,"asyncTimeout":5}]}]}}`
 	if err := os.WriteFile(path, []byte(seed), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -312,14 +348,14 @@ func TestCodeBuddyRetainedHooksRetireBareCommands(t *testing.T) {
 	}
 	commands := hookCommands(t, path)
 	for _, bare := range []string{
-		"gentle-ai review stop-hook --agent codebuddy",
+		"gentle-ai review stop-hook --agent workbuddy",
 		"gentle-ai telemetry runtime codebuddy --json",
 	} {
 		if got := countCommand(commands["Stop"], bare); got != 0 {
 			t.Fatalf("bare command %q survived the upgrade: %v", bare, commands["Stop"])
 		}
 	}
-	if got := countCommand(commands["Stop"], `"`+fakeInstalledBinary+"\" review stop-hook --agent codebuddy"); got != 1 {
+	if got := countCommand(commands["Stop"], `"`+fakeInstalledBinary+"\" review stop-hook --agent workbuddy"); got != 1 {
 		t.Fatalf("baked review hook count = %d, want 1: %v", got, commands["Stop"])
 	}
 	second, err := installRetainedClaudeHooks(home, adapter, fakeInstalledBinary, "")
@@ -328,10 +364,10 @@ func TestCodeBuddyRetainedHooksRetireBareCommands(t *testing.T) {
 	}
 }
 
-// TestCodeBuddySkillRegistryRetiresBareShWrappedCommand upgrades the
+// TestWorkBuddySkillRegistryRetiresBareShWrappedCommand upgrades the
 // UserPromptSubmit hook from the plain-name sh -c form to the baked-path form,
 // and keeps byte stability when the resolved token is the plain name.
-func TestCodeBuddySkillRegistryRetiresBareShWrappedCommand(t *testing.T) {
+func TestWorkBuddySkillRegistryRetiresBareShWrappedCommand(t *testing.T) {
 	adapter := codeBuddyAdapter(t)
 	home := t.TempDir()
 	path := adapter.SettingsPath(home)
