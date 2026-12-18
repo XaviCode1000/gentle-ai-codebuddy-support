@@ -38,6 +38,9 @@ MODE = sys.argv[1] if len(sys.argv) == 2 else 'full'
 REPORT = {}
 COMMAND_FAILURE = None
 FAULT = ''
+# TEST-only answer of the pi.dev latest-version stub: the release a stock
+# `pi update --self` installs. 1.0.0 lies outside every reviewed lock.
+PI_LATEST = '1.0.0'
 FAULT_SEEN = threading.Event()
 FAULT_RELEASE = threading.Event()
 CACHE = {}
@@ -107,7 +110,10 @@ def kernel():
     relative = membership.strip()[3:]
     group = pathlib.Path('/sys/fs/cgroup' + (relative if relative != '/' else ''))
     require(str(group.resolve()) == str(group), 'noncanonical cgroup mapping')
-    expected = {'memory.max': '3221225472', 'memory.swap.max': '0', 'cpu.max': '100000 100000', 'pids.max': '64'}
+    # The physical leaf budget mirrors the shared transient unit budget (#5815,
+    # internal/shellinstaller/user_install.go userUnitTasksMax); the exact leaf
+    # check refuses the stale 64-task budget.
+    expected = {'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': '400000 100000', 'pids.max': '512'}
     for name, value in expected.items():
         require((group / name).read_text().strip() == value, 'physical cgroup limit differs')
     require(' - cgroup2 ' in pathlib.Path('/proc/self/mountinfo').read_text(), 'cgroup2 mount missing')
@@ -150,6 +156,10 @@ def run(args, cwd=None, extra=None, timeout=180, good=True, stdout_only=False):
         COMMAND_FAILURE = {**evidence, 'nulBytes': raw.count(b'\0'),
                            'stdoutBytes': len(out), 'stdoutSHA256': hashlib.sha256(out).hexdigest(),
                            'stderrBytes': len(error), 'stderrSHA256': hashlib.sha256(error).hexdigest()}
+        if b'\0' not in raw:
+            COMMAND_FAILURE.update(stdoutTailBase64=base64.b64encode(out[-600:]).decode('ascii'),
+                                   stderrTailBase64=base64.b64encode(error[-600:]).decode('ascii'),
+                                   **failing_names(raw))
         raise RuntimeError('whole raw command output withheld: byte/NUL bound')
     text = raw.decode('utf-8', 'strict')
     if (child.returncode == 0) != good:
@@ -157,6 +167,33 @@ def run(args, cwd=None, extra=None, timeout=180, good=True, stdout_only=False):
                            'stderrBase64': base64.b64encode(error).decode('ascii')}
         raise RuntimeError('command outcome differs; bounded complete failure evidence')
     return out.decode('utf-8', 'strict') if stdout_only else text
+
+
+def failing_names(raw):
+    """Bounded failing-test names from withheld output: the verdict must name
+    its cause the way every Go refusal does, without disclosing the whole raw
+    bytes. TAP (node --test on a pipe) and Go both get their own key."""
+    text = raw.decode('utf-8', 'replace')
+    names = []
+    refusals = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        marker, _, title = stripped.partition(' - ')
+        if marker.startswith('not ok ') and title:
+            names.append(title.strip()[:200])
+        elif stripped.startswith('--- FAIL: '):
+            names.append(stripped[len('--- FAIL: '):].split(' ', 1)[0][:200])
+        refused = stripped.find('provision refused: ')
+        if refused >= 0 and len(refusals) < 8:
+            message = stripped[refused + len('provision refused: '):][:300]
+            if message not in refusals:
+                refusals.append(message)
+        if len(names) >= 16:
+            break
+    verdict = {'failingTests': names} if names else {}
+    if refusals:
+        verdict['refusals'] = refusals
+    return verdict
 
 
 def physical_inventory(root, details=None):
@@ -279,7 +316,7 @@ class Mirror(http.server.BaseHTTPRequestHandler):
                 FAULT_SEEN.set()
                 status, headers, raw = 404, {}, b''
             elif host == 'pi.dev' and self.path == '/api/latest-version':
-                status, headers, raw = 200, {'content-type': 'application/json'}, b'{"version":"1.0.0"}'
+                status, headers, raw = 200, {'content-type': 'application/json'}, json.dumps({'version': PI_LATEST}, separators=(',', ':')).encode()
             else:
                 status, headers, raw = public_bytes(host, self.path)
             self.send_response(status)
@@ -340,6 +377,21 @@ def install(target, shared=None):
     require(manifest['Destination'] == str(target), 'manifest destination')
     REPORT.setdefault('installs', []).append({'mode': manifest['Mode'], 'manifestSHA': hashlib.sha256((target / 'installation.json').read_bytes()).hexdigest()})
     return manifest
+
+
+def settle_shell_tui(prefix):
+    """Pin the installed shell's own minimal animation policy before its TUI
+    stages (#5904): the newest reviewed release boots with the full quality
+    animation, which on the single-CPU worker outlives the interactive window
+    without ever reaching the prompt. This lane qualifies command registration
+    and session behavior, not animation rendering, so it uses the product's
+    own constrained-environment policy (gentle-pi.animations/v1, potato) at
+    the bundled config home the launcher resolves (<prefix>/config/gentle-ai)."""
+    config = pathlib.Path(prefix) / 'config' / 'gentle-ai'
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    policy = config / 'animations.json'
+    policy.write_text('{"schema":"gentle-pi.animations/v1","policy":"potato"}\n', encoding='utf8')
+    os.chmod(policy, 0o600)
 
 
 def acquisition_fault(target, cleanup=False):
@@ -498,6 +550,34 @@ def project_events(fd):
     return {'partial': True, 'queueBytes': len(data), 'observedUnique': len(events), 'firstEight': sorted(events)[:8]}
 
 
+def _pid_process(pid, exe, project):
+    """True when a live process runs exactly this executable from this cwd."""
+    try:
+        return os.readlink(f'/proc/{pid}/exe') == str(exe) and os.readlink(f'/proc/{pid}/cwd') == str(project)
+    except (OSError, IOError):
+        return False
+
+
+def terminal_reply(chunk):
+    """Reply to the installed Pi's terminal capability queries the way the
+    qualifying terminal must. Unanswered queries are not evidence: they leak
+    into the capture and stall the real startup. Returns b'' when nothing
+    queried. Every token here is <= 8 bytes so a 8-byte per-chunk carry in the
+    PTY loop reassembles queries that straddle reads."""
+    replies = b''
+    if b']11;?' in chunk:
+        replies += b'\x1b]11;rgb:0000/0000/0000\x1b\\'
+    if b']10;?' in chunk:
+        replies += b'\x1b]10;rgb:ffff/ffff/ffff\x1b\\'
+    if b'\x1b[c' in chunk or b'\x1b[0c' in chunk:
+        replies += b'\x1b[?62;1;2;6;9;15;22c'
+    if b'\x1b[6n' in chunk:
+        replies += b'\x1b[1;1R'
+    if b'\x1b[?u' in chunk:
+        replies += b'\x1b[?0u'
+    return replies
+
+
 def pty_status(binding, project, command=None, extra=None, installer=None, cancel_installer=False, opening_only=False):
     project_before_entries = []
     project_before, requests_before = physical_inventory(project, project_before_entries), len(REQUESTS)
@@ -512,6 +592,13 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
 
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin:/work/personal/prefix/bin', 'HOME': str(WORK / 'home'), 'TMPDIR': str(WORK / 'tmp'), 'TERM': 'xterm-256color'}
     env.update(extra or {})
+    if installer is None and extra is None:
+        # The installed bindings delegate their launch through the real user
+        # manager (userBusEnvironment refuses without the session runtime
+        # directory), so the PTY caller carries the delegated-manager session
+        # environment exactly like the acquisition and manager calls.
+        env['XDG_RUNTIME_DIR'] = '/run/user/%d' % FIXTURE_UID
+        env['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=/run/user/%d/bus' % FIXTURE_UID
     selected = command or [str(binding)]
     require(all("'" not in value and '\n' not in value for value in selected), 'unsafe PTY command selection')
     invocation = ' '.join("'" + value + "'" for value in selected)
@@ -528,13 +615,34 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
         raise
     os.close(slave)
     raw = bytearray()
-    deadline = time.monotonic() + min(45, remaining())
+    carry = b''
+    truncated = 0
+    # The first boot of a fresh install performs the expansive setup (native
+    # persona, engram provisioning, verification), which on the single-CPU
+    # worker with a filtered network outlived the old 45s window: the TUI was
+    # still rendering its animated setup state when the check gave up (#5904).
+    deadline = time.monotonic() + min(150, remaining())
     sent = False
     typed = False
     expected = b'type, or / for commands' if opening_only else b'el Gentleman package is active.'
+    # The channel contract installs whatever gentle-pi npm's latest resolves:
+    # recent releases start with a codemode consent dialog and no longer print
+    # the historical registration line. Their branded header is rendered with
+    # cursor positioning between glyphs, so the witness is searched over the
+    # ANSI-stripped visible stream with flexible spacing — fixed bytes, never
+    # a dynamic or vacuous pass.
+    branded = re.compile(rb'\xe2\x9c\xbf\s+Gentle\s+Shell')
+    witnessed = False
     confirmed = False
     stopped = False
     observed_cwd = ''
+    trust_answered = False
+    installer_seen = False
+    extension_failure = False
+    no_models_seen = False
+    prompt_seen = False
+    stop_stage = 0
+    stop_at = 0.0
     try:
         while time.monotonic() < deadline:
             ready, _, _ = select.select([master], [], [], 0.1)
@@ -546,44 +654,88 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
                 if not part:
                     break
                 raw.extend(part)
+                # Incremental markers over every observed byte, so per-chunk
+                # truncation can never drop an assertion input.
+                installer_seen = installer_seen or b'Gentle Shell Linux user installer' in part
+                extension_failure = extension_failure or b'Failed to load extension' in part
+                no_models_seen = no_models_seen or b'No models available.' in part
+                prompt_seen = prompt_seen or b'type, or / for commands' in part
+                # Answer the installed Pi's terminal capability queries; a real
+                # terminal answers, and unanswered queries stall the startup.
+                scan = carry + part
+                carry = scan[-8:]
+                reply = terminal_reply(scan)
+                if reply:
+                    os.write(master, reply)
+                # Per-chunk truncation keeps the whole capture bound: the
+                # retained window stays bounded, every discarded byte is
+                # counted and disclosed, and no assertion input is lost.
+                if len(raw) > 65536:
+                    discarded = len(raw) - 65536
+                    del raw[:discarded]
+                    truncated += discarded
                 require(len(raw) <= 65536, 'whole PTY capture bound')
-                # Credentialless Pi emits this fallback after installing its editor submit handler.
-                input_ready = b'No models available.' in raw if installer is None else b'Gentle Shell Linux user installer' in raw
+                # The channel contract witnesses registration with either the
+                # historical line or the branded header over the ANSI-stripped
+                # stream; the exit choreography starts on the same witness.
+                visible = re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-B]|\x1b[=>]', b'', bytes(raw))
+                witnessed = expected in raw or (not opening_only and branded.search(visible))
+                input_ready = installer_seen if installer is not None else (no_models_seen or prompt_seen)
+                if not trust_answered and b'Trust project folder' in raw:
+                    time.sleep(0.2)
+                    require(os.write(master, b'\r') == 1, 'incomplete PTY trust answer')
+                    trust_answered = True
                 if not typed and input_ready and not opening_only:
                     if installer is not None:
                         os.write(master, b'\x1b' if cancel_installer else (str(installer) + '\r').encode())
                         confirmed = cancel_installer
                         sent = True
+                        typed = True
                     else:
-                        command_text = b'/gentle:status'
+                        # Pi 1.3.0's editor runs without echo: type and submit
+                        # in one write, because the typed command echo never
+                        # comes back and waiting for it deadlocks the driver.
+                        command_text = b'/gentle:status\r'
                         require(os.write(master, command_text) == len(command_text), 'incomplete PTY command typing')
-                    typed = True
-                if installer is None and typed and not sent and b'/gentle:status' in raw:
-                    require(os.write(master, b'\r') == 1, 'incomplete PTY command submission')
-                    sent = True
+                        typed = True
+                        sent = True
                 if installer is not None and not confirmed and b'Confirm this physical selection' in raw:
                     os.write(master, b'y')
                     confirmed = True
-                if installer is None and expected in raw and (input_ready or not opening_only) and not stopped:
+                if installer is None and witnessed and (input_ready or not opening_only) and not stopped:
                     foreground = os.tcgetpgrp(master)
                     observed_cwd = os.readlink(f'/proc/{foreground}/cwd')
                     require(observed_cwd == str(project), 'actual foreground caller CWD differs')
                     if opening_only:
-                        require(os.readlink(f'/proc/{foreground}/exe') == str(binding.parent.parent / 'runtime/node/bin/node'), 'actual foreground private Node differs')
-                        require(b'Failed to load extension' not in raw, 'Gentle startup extension failure')
-                    stop_key = b'\x04' if opening_only else b'\x03\x03'
-                    require(os.write(master, stop_key) == len(stop_key), 'incomplete PTY exit input')
+                        # The delegated launch keeps the installation's own
+                        # supervisor as the foreground group leader and runs
+                        # the private Node inside the user unit, so custody and
+                        # the live private-Node project process are both
+                        # asserted instead of one direct-child artifact.
+                        require(os.readlink(f'/proc/{foreground}/exe') == str(binding.parent.parent / 'supervisor'), 'actual foreground launch custody differs')
+                        require(any(_pid_process(pid, binding.parent.parent / 'runtime/node/bin/node', project) for pid in os.listdir('/proc') if pid.isdigit()), 'actual foreground private Node differs')
+                        require(not extension_failure, 'Gentle startup extension failure')
                     stopped = True
+                    stop_stage = 1
+                    stop_at = time.monotonic()
+                if stopped and stop_stage in (1, 2, 3) and time.monotonic() - stop_at >= 0.5:
+                    # Pi 1.3.0 clears the line on the first interrupt and exits
+                    # on the following ctrl+c/ctrl+d: the staged sequence its
+                    # own footer documents, not a single dead keystroke.
+                    key = {1: b'\x03', 2: b'\x03', 3: b'\x04'}[stop_stage]
+                    require(os.write(master, key) == len(key), 'incomplete PTY exit input')
+                    stop_stage += 1
+                    stop_at = time.monotonic()
                 if b'GUEST-STATUS:' in raw:
                     require(b'GUEST-STATUS:0' in raw, 'interactive child failed; evidence retained')
                     require(os.tcgetpgrp(master) == child.pid, 'real caller terminal foreground not restored')
                     os.write(master, b'finish\n')
                     break
         if installer is None:
-            require(expected in raw, 'actual Gentle UI opening not observed' if opening_only else 'actual Gentle command registration not observed')
+            require(witnessed, 'actual Gentle UI opening not observed' if opening_only else 'actual Gentle command registration not observed')
             if opening_only:
                 require(stopped and b'GUEST-STATUS:0' in raw, 'Gentle opening did not settle successfully')
-            require(b'Gentle Shell Linux user installer' not in raw, 'ordinary launch opened installer')
+            require(not installer_seen, 'ordinary launch opened installer')
         else:
             require(confirmed and b'GUEST-STATUS:0' in raw, 'installer TUI did not settle successfully')
             REPORT['installerCancel' if cancel_installer else 'installerTUI'] = 'actual PTY idle cancellation' if cancel_installer else 'actual PTY physical review, typed confirmation and settled idempotent install'
@@ -620,7 +772,7 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
                                                     'wholeUnique': observed if len(data) <= 1024 else 'withheld'}
             require(origins <= {'pi.dev'}, 'ordinary launch requested installer/package artifacts')
             REPORT['ordinaryStartup'] = 'blank caller project preserved; fixture-origin installer/package requests absent (not whole-network attestation)'
-        REPORT.setdefault('pty', []).append({'binding': binding.name, 'rawBytes': len(raw), 'rawSHA256': hashlib.sha256(raw).hexdigest(), 'nulBytes': raw.count(0), 'GentleRegistered': installer is None and not opening_only, 'GentleUIOpened': opening_only, 'foregroundCWD': observed_cwd, 'callerForegroundRestored': True})
+        REPORT.setdefault('pty', []).append({'binding': binding.name, 'rawBytes': len(raw), 'capturedBytes': len(raw) + truncated, 'truncatedBytes': truncated, 'rawSHA256': hashlib.sha256(bytes(raw)).hexdigest(), 'nulBytes': raw.count(0), 'GentleRegistered': installer is None and not opening_only, 'GentleUIOpened': opening_only, 'foregroundCWD': observed_cwd, 'callerForegroundRestored': True})
     except Exception:
         if installer is None and command is None:
             snapshot = bytes(raw)
@@ -660,7 +812,7 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
                 # it is neither a complete stream nor a startup/registration proof.
                 'tailBytes': min(len(snapshot), 1024),
                 'tailBase64': base64.b64encode(snapshot[-1024:]).decode('ascii'),
-                'bytes': len(snapshot), 'sha256': hashlib.sha256(snapshot).hexdigest(),
+                'bytes': len(snapshot), 'truncatedBytes': truncated, 'sha256': hashlib.sha256(snapshot).hexdigest(),
                 'nulBytes': snapshot.count(0), 'strictUTF8': valid_utf8,
                 'typingSent': typed, 'commandSent': sent, 'registrationObserved': b'el Gentleman package is active.' in snapshot,
                 'extensionLoadError': b'Failed to load extension' in snapshot,
@@ -675,9 +827,35 @@ def pty_status(binding, project, command=None, extra=None, installer=None, cance
                 'openingObserved': opening_only and expected in snapshot, 'exitInputSent': stopped,
                 'statusObserved': b'GUEST-STATUS:' in snapshot, 'exit': child.poll(),
                 'deadlineExpired': time.monotonic() >= deadline, 'foregroundCWD': observed_cwd,
+                # Bounded diagnosis of a spinner/stall state: the distinct
+                # capability queries the TUI emitted (an unanswered new query
+                # stalls startup) and the printable head of the capture, which
+                # names whatever dialog or banner preceded the animation. The
+                # whole verdict must stay under the 4096-byte Guest bound.
+                'queries': sorted({match.decode('ascii') for match in re.findall(
+                    rb'\x1b\[[0-9;?<>=]*[cntup]|\x1b\][0-9]+;\?', snapshot)})[:12],
+                # Renderer identity: pi-tui enters the alternate screen before
+                # painting. Its absence means the launcher never reached the
+                # TUI (the spinner is the launcher's own), so the stall sits in
+                # the delegated-manager launch path, not in the app.
+                'altScreenEnter': b'\x1b[?1049h' in snapshot,
+                'firstBytesHex': snapshot[:48].hex(),
+                'setupTextSeen': any(marker in snapshot for marker in
+                                     (b"You're ready", b'verify:', b'engram binary was installed')),
+                'printableNonSpace': len(re.sub(rb'[\x1b\x00-\x20\x7f-\xff]', b'', snapshot)),
+                'printableHead': re.sub(rb'[^\x20-\x7e]', b' ', re.sub(
+                    rb'\x1b\[[0-9;?<>]*[a-zA-Z]|\x1b\][^\x07]*(\x07|\x1b\\)', b' ', snapshot[:1500])).decode('ascii', 'replace')[:400],
             }
             if valid_utf8 and b'\0' not in snapshot and len(snapshot) < 4096:
                 REPORT['ptyFailureBuffer'] = base64.b64encode(snapshot).decode('ascii')
+            # Persist the whole capture for off-runner frame analysis; the
+            # workflow's failure-diagnosis artifact ships /work/pty-failure.bin.
+            try:
+                capture = pathlib.Path('/work/pty-failure.bin')
+                capture.write_bytes(snapshot)
+                capture.chmod(0o644)  # The runner user ships it in the artifact.
+            except OSError:
+                pass
         raise
     finally:
         if child.poll() is None:
@@ -901,6 +1079,21 @@ def home_preservation_violations(before_entries, after_entries, original_profile
     return violations
 
 
+def drop_separate_companion(prefix):
+    """Only Separate carries the Engram companion; a stock shared prefix never has it."""
+    shutil.rmtree(os.path.join(prefix, 'lib/node_modules/gentle-engram'), ignore_errors=True)
+    for link in ('bin/pi-engram', 'lib/node_modules/.bin/pi-engram'):
+        if os.path.lexists(os.path.join(prefix, link)):
+            os.unlink(os.path.join(prefix, link))
+    hidden = os.path.join(prefix, 'lib/node_modules/.package-lock.json')
+    if os.path.isfile(hidden):
+        with open(hidden, 'rb') as handle:
+            lock = json.loads(handle.read())
+        if lock.get('packages', {}).pop('node_modules/gentle-engram', None) is not None:
+            with open(hidden, 'w') as handle:
+                handle.write(json.dumps(lock, indent=2) + '\n')
+
+
 def mvp_smoke(personal):
     source = os.environ.get('GENTLE_GUEST_SOURCE_SHA', '')
     require(len(source) == 40 and all(c in '0123456789abcdef' for c in source), 'exact candidate source revision missing')
@@ -919,12 +1112,43 @@ def mvp_smoke(personal):
     manifest = install(target)
     require(manifest['Mode'] == 'separate', 'smoke installed a different mode')
     prefix = pathlib.Path(manifest['Prefix'])
-    require(run([str(target / 'bin/pi'), '--version']).strip() == '1.3.0', 'authenticated Pi version differs')
-    require(json.loads((prefix / 'lib/node_modules/gentle-pi/package.json').read_text())['version'] == '4.3.0', 'authenticated Gentle version differs')
-    native = prefix / 'lib/node_modules/gentle-pi/.gentle-ai/v4.2.0/gentle-ai'
-    require(hashlib.sha256(native.read_bytes()).hexdigest() == '9212c7b16ea9abfe93e3a16b29d8390e7762b5c07730cf05df1f3e7892ff96a4', 'authenticated native bytes differ')
-    require('4.2.0' in run([str(native), '--version']), 'authenticated native v4 did not execute')
+    # The generated lock records every root the install resolved at `latest`
+    # (gentle-pi pinned to its listed release): Pi's authenticated version is
+    # the one that lock pinned, not a frozen literal.
+    generated = json.loads((target / 'runtime/project/package-lock.json').read_text())
+    pi_version = run([str(target / 'bin/pi'), '--version']).strip()
+    require(pi_version == generated['packages']['node_modules/@earendil-works/pi-coding-agent']['version'], 'authenticated Pi version differs')
+    # Stable installs gentle-pi at the newest release of the staged reviewed
+    # list (S19), not a frozen version: authenticate the outcome against the
+    # list the install declared, its supplier files and the generated lock.
+    reviewed = json.loads((target / 'gentle-pi-suppliers.json').read_text())
+    require(reviewed.get('schema') == 'gentle-shell-reviewed-suppliers/v1' and reviewed.get('releases'), 'staged reviewed list differs')
+    semver = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
+    require(all(semver.fullmatch(version) and re.fullmatch(r'[0-9a-f]{64}', entry.get('installer', '')) and
+                re.fullmatch(r'[0-9a-f]{64}', entry.get('binary', '')) and
+                re.fullmatch(r'sha512-[A-Za-z0-9+/]{86}==', entry.get('integrity', ''))
+                for version, entry in reviewed['releases'].items()), 'staged reviewed list entry shape differs')
+    gentle_version = max(reviewed['releases'], key=lambda version: tuple(int(part) for part in version.split('.')))
+    gentle = json.loads((prefix / 'lib/node_modules/gentle-pi/package.json').read_text())
+    require(gentle.get('version') == gentle_version, 'installed Gentle is not the newest reviewed release')
+    gentle_entry = reviewed['releases'][gentle_version]
+    for relative, expected in [('scripts/gentle-ai-installer.mjs', gentle_entry['installer']),
+                               ('runtime/gentle-ai-binary.mjs', gentle_entry['binary'])]:
+        require(hashlib.sha256((prefix / 'lib/node_modules/gentle-pi' / relative).read_bytes()).hexdigest() == expected,
+                'reviewed supplier bytes differ')
+    require(generated['packages']['node_modules/gentle-pi']['integrity'] == gentle_entry['integrity'],
+            'locked Gentle SRI differs from the reviewed entry')
+    native_root = prefix / 'lib/node_modules/gentle-pi/.gentle-ai'
+    bundles = [item for item in native_root.iterdir() if item.is_dir() and semver.fullmatch(item.name[1:] or '')]
+    require(len(bundles) == 1, 'native bundle layout differs')
+    native = bundles[0] / 'gentle-ai'
+    native_manifest = json.loads((bundles[0] / 'integrity.json').read_text())
+    require(native_manifest.get('version') == bundles[0].name[1:] and
+            hashlib.sha256(native.read_bytes()).hexdigest() == native_manifest.get('binarySha256'),
+            'authenticated native bytes differ')
+    require(native_manifest['version'] in run([str(native), '--version']), 'authenticated native v4 did not execute')
     pty_status(pathlib.Path(SUPERVISOR), WORK / 'project', [SUPERVISOR, 'shell', 'install'], installer=target)
+    settle_shell_tui(target / 'prefix')
     for name in ['gentle-shell', 'pi']:
         pty_status(target / 'bin' / name, WORK / 'project', opening_only=True)
     home_after = []
@@ -933,11 +1157,11 @@ def mvp_smoke(personal):
     home_changes = home_preservation_violations(home_before, home_after, original_profile, target)
     require(not home_changes, 'personal agent or shell configuration changed beyond the launchers and PATH line: %s' % home_changes[:8])
     require((WORK / 'gofmt.data').is_file() and (WORK / 'gofmt.data').stat().st_size == 0, 'candidate source formatting differs')
-    REPORT.update(functionalReady=False, mvpSmoke={'outcome': 'PASS', 'sourceSHA': source, 'pi': '1.3.0', 'gentle': '4.3.0', 'native': '4.2.0', 'personalPiAndShellPreserved': True, 'coldInstallerTUI': 'deferred', 'fullJourney': 'deferred'})
+    REPORT.update(functionalReady=False, mvpSmoke={'outcome': 'PASS', 'sourceSHA': source, 'pi': pi_version, 'gentle': gentle_version, 'native': native_manifest['version'], 'personalPiAndShellPreserved': True, 'coldInstallerTUI': 'deferred', 'fullJourney': 'deferred'})
 
 
 def main():
-    global FAULT
+    global FAULT, PI_LATEST
     require(MODE in {'probe', 'direct', 'full', 'smoke'}, 'explicit qualification mode')
     if MODE == 'probe':
         kernel()
@@ -1000,13 +1224,21 @@ def main():
         REPORT['existingParentGuard'] = 'occupied installation refused under changed nonprivate parent'
         run(['git', '-c', 'core.hooksPath=/dev/null', 'init', '-q', str(WORK / 'project')])
         run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Guest Fixture', '-c', 'user.email=guest@invalid.local', 'commit', '--allow-empty', '-m', 'fixture'], cwd=WORK / 'project')
-        native = pathlib.Path(manifest['Prefix']) / 'lib/node_modules/gentle-pi/.gentle-ai/v4.2.0/gentle-ai'
-        require('4.2.0' in run([str(native), '--version']), 'authenticated native v4 did not execute')
+        # The resolved reviewed release moves with every gentle-pi publish, so
+        # derive the native bundle from the installed tree (#5904): exactly one
+        # semver directory, whose bytes the integrity manifest authenticates.
+        native_root = pathlib.Path(manifest['Prefix']) / 'lib/node_modules/gentle-pi/.gentle-ai'
+        semver = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
+        bundles = [item for item in native_root.iterdir() if item.is_dir() and semver.fullmatch(item.name[1:] or '')]
+        require(len(bundles) == 1, 'native bundle layout differs')
+        native = bundles[0] / 'gentle-ai'
+        require(bundles[0].name[1:] in run([str(native), '--version']), 'authenticated native v4 did not execute')
         backend = json.loads(run([str(native), 'review', 'status', '--contract', 'gentle-ai.review-integration/v2', '--cwd', str(WORK / 'project'), '--projection', 'workspace', '--next-transition'], cwd=WORK / 'project', timeout=35, stdout_only=True))
         require(backend.get('contract') == 'gentle-ai.review-integration/v2' and backend.get('operation') == 'review.status' and backend.get('applicability') == 'unrelated', 'native read-only negotiated status identity differs')
         require(backend.get('authority') is None and backend.get('candidates') == [], 'fresh native status unexpectedly contains review authority')
         require(backend.get('schema') in {'gentle-ai.review-integration.status/v' + str(v) for v in [3, 5, 6, 7, 8, 9]}, 'unsupported native status schema')
         REPORT['nativeBackend'] = backend['schema']
+        settle_shell_tui(target / 'prefix')  # Channel overlays re-provision the prefix.
         pty_status(target / 'bin/gentle-shell', WORK / 'project')
         pty_status(target / 'bin/pi', WORK / 'project')
         prefix, agent = pathlib.Path(manifest['Prefix']), pathlib.Path(manifest['Agent'])
@@ -1016,16 +1248,45 @@ def main():
         require('0.99.2' in run([str(target / 'bin/pi'), '--version']), 'authenticated prior did not launch')
         nested = prefix / 'lib/node_modules/@earendil-works/pi-coding-agent/node_modules/@earendil-works/pi-tui/package.json'
         require(json.loads(nested.read_text())['version'] == '0.99.2', 'actual prior nested TUI placement differs')
-        run([str(target / 'bin/pi'), 'update', '--self'], cwd=WORK / 'project', timeout=180)
-        require('1.3.0' in run([str(target / 'bin/pi'), '--version']), 'actual stock prior-to-next transition absent')
-        require(roots_before == [(p.stat().st_dev, p.stat().st_ino) for p in [prefix, agent]], 'update replaced physical selected roots')
-        require(all((target / 'bin' / name).read_bytes() == data for name, data in bindings_before.items()), 'update changed owned command bindings')
-        REPORT['trueUpgrade'] = 'actual published 0.99.2 to 1.3.0 stock updater; TEST-only Pi API selection, not public latest authority'
-        run([str(target / 'bin/pi'), 'update', '--self', '--force'], cwd=WORK / 'project', timeout=180)
-        run([str(target / 'bin/pi'), '--version'], cwd=WORK / 'project')
-        REPORT['stockForce'] = 'actual separate same-version reinstall after true upgrade'
+        # The stub selects the Pi release the generated lock pinned. From the
+        # frozen prior parent even that update is refused by construction:
+        # stock `npm install -g` keeps the prior lock's top-level packages
+        # (pi-ai 1.0.0 among them), which the generated lock never admits once
+        # Pi leaves 0.99.2 (#6170, #6045). The next launch stays refused and
+        # confirmed recovery restores the modern locked cohort prepare-prior
+        # saved.
+        lock_pi = json.loads((target / 'runtime/project/package-lock.json').read_text())['packages']['node_modules/@earendil-works/pi-coding-agent']['version']
+        PI_LATEST = lock_pi
+        refused = run([str(target / 'bin/pi'), 'update', '--self'], cwd=WORK / 'project', timeout=180, good=False)
+        require('global package lacks authenticated metadata' in refused, 'prior-parent self-update was not refused for its unauthenticated packages')
+        require(roots_before == [(p.stat().st_dev, p.stat().st_ino) for p in [prefix, agent]], 'refused update replaced physical selected roots')
+        require(all((target / 'bin' / name).read_bytes() == data for name, data in bindings_before.items()), 'refused update changed owned command bindings')
+        run([str(target / 'bin/pi'), '--version'], good=False)
+        upgrade_recovery = run([SUPERVISOR, 'shell', 'recover', str(target), 'inspect'])
+        upgrade_token = next(line.split(': ', 1)[1] for line in upgrade_recovery.splitlines() if line.startswith('Recovery confirmation: '))
+        run([SUPERVISOR, 'shell', 'recover', str(target), upgrade_token], timeout=120)
         coding_metadata = prefix / 'lib/node_modules/@earendil-works/pi-coding-agent/package.json'
+        # The recovered locked cohort's metadata is the reference every later
+        # recovery must restore byte for byte.
         expected_metadata = coding_metadata.read_bytes()
+        require(json.loads(expected_metadata)['version'] == lock_pi, 'prior-parent recovery did not restore the locked cohort')
+        require(lock_pi in run([str(target / 'bin/pi'), '--version']), 'locked cohort did not launch after prior-parent refusal')
+        REPORT['priorParentUpdate'] = 'refused+recovered %s' % lock_pi
+        # On the modern cohort the stock updater reinstalls the locked release,
+        # but `npm install -g` reshapes the graph the install sealed, so the
+        # post-launch readback refuses it like every npm-driven Pi update and
+        # confirmed recovery restores the sealed cohort.
+        refused = run([str(target / 'bin/pi'), 'update', '--self', '--force'], cwd=WORK / 'project', timeout=180, good=False)
+        require('global graph changed' in refused, 'locked force reinstall was not refused for its changed graph')
+        require(roots_before == [(p.stat().st_dev, p.stat().st_ino) for p in [prefix, agent]], 'refused update replaced physical selected roots')
+        require(all((target / 'bin' / name).read_bytes() == data for name, data in bindings_before.items()), 'refused update changed owned command bindings')
+        run([str(target / 'bin/pi'), '--version'], good=False)
+        upgrade_recovery = run([SUPERVISOR, 'shell', 'recover', str(target), 'inspect'])
+        upgrade_token = next(line.split(': ', 1)[1] for line in upgrade_recovery.splitlines() if line.startswith('Recovery confirmation: '))
+        run([SUPERVISOR, 'shell', 'recover', str(target), upgrade_token], timeout=120)
+        require(coding_metadata.read_bytes() == expected_metadata, 'locked force recovery did not restore known bytes')
+        require(lock_pi in run([str(target / 'bin/pi'), '--version']), 'locked cohort did not launch after force refusal')
+        REPORT['lockedForceUpdate'] = 'graph-refused+recovered %s' % lock_pi
         corrupted = json.loads(expected_metadata)
         corrupted['version'] = '9.9.9'
         coding_metadata.write_text(json.dumps(corrupted))
@@ -1034,10 +1295,28 @@ def main():
         upgrade_token = next(line.split(': ', 1)[1] for line in upgrade_recovery.splitlines() if line.startswith('Recovery confirmation: '))
         run([SUPERVISOR, 'shell', 'recover', str(target), upgrade_token], timeout=120)
         require(coding_metadata.read_bytes() == expected_metadata, 'separate upgrade preimages did not restore known bytes')
-        require('1.3.0' in run([str(target / 'bin/pi'), '--version']), 'restored known cohort did not retry successfully')
+        require(lock_pi in run([str(target / 'bin/pi'), '--version']), 'restored known cohort did not retry successfully')
         REPORT['upgradeRecovery'] = 'actual unknown cohort refused, full saved trees restored and authenticated retry observed'
+        # A stock self-update to a release outside the reviewed lock (#6170):
+        # npm writes it, the post-launch readback refuses its unauthenticated
+        # packages or the changed graph (whichever check fires first), the
+        # next launch stays refused, and confirmed recovery restores the
+        # authenticated locked cohort.
+        PI_LATEST = '1.0.0'
+        refused = run([str(target / 'bin/pi'), 'update', '--self', '--force'], cwd=WORK / 'project', timeout=180, good=False)
+        require('global package lacks authenticated metadata' in refused or 'global graph changed' in refused, 'out-of-lock self-update was not refused by the global readback')
+        require(roots_before == [(p.stat().st_dev, p.stat().st_ino) for p in [prefix, agent]], 'refused update replaced physical selected roots')
+        require(all((target / 'bin' / name).read_bytes() == data for name, data in bindings_before.items()), 'refused update changed owned command bindings')
+        run([str(target / 'bin/pi'), '--version'], good=False)
+        upgrade_recovery = run([SUPERVISOR, 'shell', 'recover', str(target), 'inspect'])
+        upgrade_token = next(line.split(': ', 1)[1] for line in upgrade_recovery.splitlines() if line.startswith('Recovery confirmation: '))
+        run([SUPERVISOR, 'shell', 'recover', str(target), upgrade_token], timeout=120)
+        require(coding_metadata.read_bytes() == expected_metadata, 'out-of-lock recovery did not restore known bytes')
+        require(lock_pi in run([str(target / 'bin/pi'), '--version']), 'authenticated cohort did not launch after out-of-lock refusal')
+        REPORT['outOfLockUpdate'] = '1.0.0 refused+recovered %s' % lock_pi
         shared_prefix, shared_agent = WORK / 'shared-prefix', WORK / 'shared-agent'
         shutil.copytree(manifest['Prefix'], shared_prefix, symlinks=True)
+        drop_separate_companion(shared_prefix)
         shared_agent.mkdir(mode=0o700)
         (shared_agent / 'settings.json').write_text('{}\n')
         os.chmod(shared_prefix, 0o700)
@@ -1049,6 +1328,7 @@ def main():
         tool_acquisition_fault(WORK / 'parents/tool-fault', (shared_prefix, shared_agent))
         shared_manifest = install(shared, (shared_prefix, shared_agent))
         require(shared_manifest['Prefix'] == str(shared_prefix) and shared_manifest['Agent'] == str(shared_agent), 'shared physical binding selection')
+        settle_shell_tui(shared_prefix)
         pty_status(shared / 'bin/gentle-shell', WORK / 'project')
         pty_status(shared / 'bin/pi', WORK / 'project')
         REPORT['manager'] = 'UNQUALIFIED: real externally provided delegated manager required'
@@ -1088,21 +1368,31 @@ def main():
         if MODE == 'full':
             format_data = WORK / 'gofmt.data'
             require(format_data.is_file() and format_data.stat().st_size == 0, 'whole source formatting not yet qualified')
-            require(all(key in REPORT for key in ['manager', 'nativeBackend', 'trueUpgrade', 'upgradeRecovery', 'installerTUI', 'installerCancel', 'publicationUncertainty', 'sharedRecovery', 'recoveryFaultMatrix']), 'full observed qualification record incomplete')
+            require(all(key in REPORT for key in ['manager', 'nativeBackend', 'priorParentUpdate', 'lockedForceUpdate', 'upgradeRecovery', 'outOfLockUpdate', 'installerTUI', 'installerCancel', 'publicationUncertainty', 'sharedRecovery', 'recoveryFaultMatrix']), 'full observed qualification record incomplete')
     finally:
         server.shutdown()
         server.server_close()
+    sys.stdout.buffer.write(bounded_report())
+
+
+def bounded_report():
+    # The workflow surfaces the whole Guest output only below 4096 bytes, and
+    # the pnpm root diagnostics printed earlier already use part of it. Every
+    # qualification assertion has run by now, so an oversized record is
+    # replaced by its reached keys plus the size and digest of the full record.
     output = (json.dumps(REPORT, sort_keys=True, separators=(',', ':')) + '\n').encode()
-    require(len(output) < 4096, 'entire raw Guest report withheld above bound')
-    sys.stdout.buffer.write(output)
+    if len(output) >= 2048:
+        compact = {'functionalReady': REPORT.get('functionalReady', False), 'reached': sorted(REPORT),
+                   'reportBytes': len(output), 'reportSHA256': hashlib.sha256(output).hexdigest()}
+        output = (json.dumps(compact, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    require(len(output) < 2048, 'entire raw Guest report withheld above bound')
+    return output
 
 
 try:
     main()
     if MODE == 'smoke':
-        output = (json.dumps(REPORT, sort_keys=True, separators=(',', ':')) + '\n').encode()
-        require(len(output) < 4096, 'entire raw Guest report withheld above bound')
-        sys.stdout.buffer.write(output)
+        sys.stdout.buffer.write(bounded_report())
 except Exception as error:
     message = {'functionalReady': False, 'errorType': type(error).__name__, 'reason': str(error)[:240], 'rawStockOutput': 'withheld',
                'elapsedSeconds': round(time.monotonic() - START), 'reached': sorted(key for key in REPORT if not key.startswith('pty'))}

@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/reviewerprovider"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/reviewtransaction"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewerprovider"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewtransaction"
 )
 
 // reviewContractRequiredForActionEligibilityReason is the single wording
@@ -26,6 +26,11 @@ import (
 // accepted contract value rather than only describing the requirement.
 const reviewContractRequiredForActionEligibilityReason = "--action-eligibility and --next-transition require --contract " +
 	ReviewIntegrationContractV1 + " or " + ReviewIntegrationContractV2
+
+// reviewNonBlockingFindingsRequiresContractReason refuses the
+// --non-blocking-findings opt-in outside the contract whose STATUS schema
+// (status/v9) declares non_blocking_findings.
+const reviewNonBlockingFindingsRequiresContractReason = "--non-blocking-findings requires --contract " + ReviewIntegrationContractV2
 
 // reviewStatusTargetSelectorsRequireContractReason is the sibling of
 // reviewContractRequiredForActionEligibilityReason above: it names the same
@@ -494,26 +499,19 @@ type facadeRefuterOutcome struct {
 	ProofRefs []string                          `json:"proof_refs"`
 }
 
-var reviewFacadeOperationTimeout = 25 * time.Second
-
-// reviewFacadeStartOperationTimeout is the deadline for review.start only.
-// START performs full candidate construction (snapshot, hashing, frozen
-// context) over the real workspace, which can exceed the shared 25s facade
-// deadline for a valid large candidate. It is a fixed constant, not a
-// configurable timeout framework: every other operation keeps using
-// reviewFacadeOperationTimeout unchanged, including the two existing tests
-// that mutate that var directly.
-const reviewFacadeStartOperationTimeout = 120 * time.Second
-
-// reviewFacadeOperationDeadline selects the operation-scoped deadline.
-// review.start uses its own larger constant; every other operation keeps the
-// shared reviewFacadeOperationTimeout var byte-identical.
-func reviewFacadeOperationDeadline(operation string, _ []string) time.Duration {
-	if operation == "review.start" {
-		return reviewFacadeStartOperationTimeout
-	}
-	return reviewFacadeOperationTimeout
-}
+// reviewFacadeOperationTimeout is the single operation-scoped deadline every
+// negotiated review operation shares.
+//
+// It is deliberately not per-operation. A bound STATUS performs the same
+// repository work as START (identity resolution, snapshot construction,
+// base-range derivation, predecessor ancestry), so a smaller STATUS budget
+// aborts legitimate candidates on slow hosts -- Windows process spawn and ACL
+// cost, large repositories, accumulated review stores -- while START proceeds.
+// That asymmetry is the reported class in #4655, #5464, #5595, #6304, #6336,
+// #6355 and #6391, whose envelopes all read `phase: pre_native` with
+// `cause: context deadline exceeded`. One generous budget keeps the hang guard
+// without reserving headroom for a single verb.
+var reviewFacadeOperationTimeout = 120 * time.Second
 
 var reviewFacadeCommandRunner = runReviewCommandContext
 
@@ -595,7 +593,7 @@ func (err *reviewStartContextError) Unwrap() error { return err.Cause }
 
 func RunReview(args []string, stdout io.Writer) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(stdout, "Usage: gentle-ai review <acknowledge-approved|capture-result|capture-correction-plan|capture-refuter|capture-unachievable|capture-validation|lens-context|capabilities|assess|start|validate|status|repair|invalidate|abandon|recover|reclaim|store-reset|inspect-authority|inspect-candidate|reopen-results|schema|opencode-transport> [flags]\n\nOrdinary review facade; repository scope, authority, canonical artifacts, and lifecycle transitions are derived by Go. Provider transports relay opaque bytes only; Go materializes, admits, captures, and closes review on its final causal event. Generic review recover remains unchanged. Use review repair --preflight for provider-owned classified authority repair.")
+		_, _ = fmt.Fprintln(stdout, "Usage: gentle-ai review <acknowledge-approved|capture-result|capture-correction-plan|capture-refuter|capture-unachievable|capture-validation|lens-context|capabilities|assess|start|validate|status|repair|invalidate|abandon|recover|reclaim|store-reset|inspect-authority|inspect-candidate|reopen-results|schema|opencode-transport> [flags]\n\nOrdinary review facade; repository scope, authority, canonical artifacts, and lifecycle transitions are derived by Go. Provider transports relay opaque bytes only; Go materializes, admits, captures, and closes review on its final causal event. Generic review recover remains unchanged. Use review repair --preflight to inspect damaged authority and its leaf disposition plan.")
 		return nil
 	}
 	operation, negotiated, preflightFailure := reviewIntegrationFailureRoute(args)
@@ -618,8 +616,17 @@ func RunReview(args []string, stdout io.Writer) error {
 		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), reviewFacadeOperationDeadline(operation, args[1:]))
+	ctx, cancel := context.WithTimeout(context.Background(), reviewFacadeOperationTimeout)
 	defer cancel()
+	// The collector is attached for every status evaluation, not only when the
+	// operator opts into the diagnostic: a deadline failure must name the phase
+	// it died in, and the reports that reach the tracker otherwise carry only
+	// `cause: context deadline exceeded`. Emission to stderr stays opt-in.
+	var statusTimings *reviewtransaction.StatusPhaseTimings
+	if operation == "review.status" {
+		statusTimings = reviewtransaction.NewStatusPhaseTimings()
+		ctx = reviewtransaction.WithStatusPhaseTimings(ctx, statusTimings)
+	}
 	metadata, _ := reviewIntegrationOperationByName(operation)
 	joinOnTimeout := metadata.JoinOnTimeout && reviewIntegrationOperationMutates(metadata, args[1:])
 	var output bytes.Buffer
@@ -641,9 +648,19 @@ func RunReview(args []string, stdout io.Writer) error {
 			runErr = ctx.Err()
 		}
 	}
+	if statusTimings != nil && reviewStatusPhaseTimingsEnabled(args[1:]) {
+		emitReviewStatusPhaseTimings(statusTimings)
+	}
 	if runErr == nil {
 		_, err := io.Copy(stdout, &output)
 		return err
+	}
+	// The summary rides the cause when the operator asked for it, and always when
+	// the operation died on its deadline: that is the only failure shape where it
+	// explains the outcome. Other failures keep the plain error so the contracted
+	// and uncontracted existence checks stay byte-identical.
+	if statusTimings != nil && (reviewStatusPhaseTimingsEnabled(args[1:]) || errors.Is(runErr, context.DeadlineExceeded)) {
+		runErr = fmt.Errorf("%w (%s)", runErr, statusTimings.Snapshot().FormatSummary())
 	}
 	failure := newReviewIntegrationFailure(operation, args[1:], runErr)
 	// Generate the defect report before emitting the envelope so a stdout
@@ -781,7 +798,7 @@ func runReviewCommand(args []string, stdout io.Writer) error {
 }
 
 func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error {
-	flags := newReviewFlagSet("review status", stdout, "Read every compact-v2 and shipped legacy-v1 authority from the shared Git common directory; initialize local Git only for a genuinely unversioned workspace.")
+	flags := newReviewFlagSet("review status", stdout, "Read every compact-v2 authority from the shared Git common directory; initialize local Git only for a genuinely unversioned workspace.")
 	cwd := flags.String("cwd", ".", "repository path")
 	contract := flags.String("contract", "", "optional negotiated review integration contract")
 	runtimeAgent := flags.String("agent", "", "generated active runtime identity for negotiated lifecycle routing")
@@ -799,23 +816,30 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 	recoveryReason := flags.String("recovery-reason", "", "authorized recovery reason")
 	recoveryActor := flags.String("recovery-actor", "", "authorized recovery actor")
 	recoveryAuthorization := flags.String("recovery-authorization", "", "exact authorized recovery binding")
-	repairActor := flags.String("repair-actor", "", "authorized classified repair actor")
-	repairReason := flags.String("repair-reason", "", "authorized classified repair reason")
-	repairAuthorization := flags.String("repair-authorization", "", "exact classified repair authorization binding")
+	repairActor := flags.String("repair-actor", "", "authorized leaf authority disposition actor")
+	repairReason := flags.String("repair-reason", "", "authorized leaf authority disposition reason")
+	repairAuthorization := flags.String("repair-authorization", "", "exact leaf authority disposition authorization binding")
 	untrackedScope := reviewSingleValueFlag{}
 	intendedUntracked := reviewRepeatedPathFlag{}
 	expectedUntrackedInventory := reviewSingleValueFlag{}
-	intendedUntrackedSelection := flags.String("intended-untracked-selection", "", "provider-bound intended-untracked selection JSON")
+	intendedUntrackedSelection := flags.String("intended-untracked-selection", "", "provider-bound intended-untracked selection JSON; replay the submission's target and lineage selectors unchanged")
 	flags.Var(&untrackedScope, "untracked-scope", "explicit untracked scope: exclude or select")
 	flags.Var(&intendedUntracked, "intended-untracked", "repo-relative untracked path to include; repeat for each path")
 	flags.Var(&expectedUntrackedInventory, "expected-untracked-inventory", "sha256 inventory digest from review status")
 	requestContextSource := flags.String("request-context", "", "preflight review start --request-context: validate the request file without creating authority and render it into the fresh START next transition")
 	escalateItem := flags.String("escalate-item", "", "preflight review start --escalate-item (1-6) and render it into the fresh START next transition")
 	escalateReason := flags.String("escalate-reason", "", "preflight review start --escalate-reason and render it into the fresh START next transition")
-	lensSelection := flags.String("lenses", "", "preflight review start --lenses and render it into the fresh START next transition")
-	lensSelectionReason := flags.String("lenses-reason", "", "preflight review start --lenses-reason and render it into the fresh START next transition")
+	lensSelection := flags.String("lenses", "", "preflight review start --lenses; an exact reviewing recovery may resume its matching frozen selection")
+	lensSelectionReason := flags.String("lenses-reason", "", "preflight review start --lenses-reason; a resumed recovery keeps its matching frozen reason")
+	phaseTimings := flags.Bool("phase-timings", false, "emit opt-in native STATUS phase timing diagnostics")
+	nonBlockingFindings := flags.Bool("non-blocking-findings", false, "include the optional non_blocking_findings (with claims) of a correction_required or escalated authority in negotiated output; requires --contract "+ReviewIntegrationContractV2)
 	if err := parseReviewFlags(flags, args); err != nil {
 		return err
+	}
+	if reviewtransaction.StatusPhaseTimingsFromContext(ctx) == nil && (*phaseTimings || reviewStatusPhaseTimingsEnvEnabled()) {
+		timings := reviewtransaction.NewStatusPhaseTimings()
+		ctx = reviewtransaction.WithStatusPhaseTimings(ctx, timings)
+		defer emitReviewStatusPhaseTimings(timings)
 	}
 	if reviewHelpRequested(args) {
 		return nil
@@ -838,6 +862,9 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 	if *contract != "" {
 		if err := validateReviewIntegrationContract(*contract); err != nil {
 			return err
+		}
+		if *nonBlockingFindings && *contract != ReviewIntegrationContractV2 {
+			return reviewPreflightError(errors.New(reviewNonBlockingFindingsRequiresContractReason))
 		}
 		// rdd-risk-gated S17: the START options are validated before the
 		// repository is touched, so a refused preflight writes nothing.
@@ -939,48 +966,59 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		intendedScope := reviewIntendedUntrackedScope{Intended: []string{}}
 		hydratedIntendedScope := false
 		// pendingApprovedTerminalTarget carries the exact frozen target kind
-		// and base ref an approved-pending lineage resumed below, so a
-		// selectorless refresh can rebuild the same committed-range
-		// projection instead of silently defaulting to current-changes
-		// (gentle-pi#569).
+		// and base ref an approved-pending or correction-required lineage
+		// resumed below, so a selectorless refresh can rebuild the same
+		// committed-range projection instead of silently defaulting to
+		// current-changes (gentle-pi#569, gentle-shell#2379).
 		var pendingApprovedTerminalTarget *reviewtransaction.Snapshot
+		// An empty selection is already frozen for the correction. Wait for
+		// native STATUS to confirm that re-entry names that same target.
+		var frozenEmptyCorrectionTarget *reviewtransaction.Snapshot
+		var frozenCommittedEscalation *reviewtransaction.CompactRecord
+		untrackedDeclared := reviewIntendedUntrackedDeclared(untrackedScope, intendedUntracked, expectedUntrackedInventory)
+		committedRange := *committedOnly
 		if selectedProjection == reviewtransaction.ProjectionStaged {
-			if reviewIntendedUntrackedDeclared(untrackedScope, intendedUntracked, expectedUntrackedInventory) {
+			if untrackedDeclared {
 				return reviewPreflightError(errors.New("staged projection does not accept intended-untracked selection; remove those flags and rerun `gentle-ai review status --projection staged`"))
 			}
 		} else {
-			if !reviewIntendedUntrackedDeclared(untrackedScope, intendedUntracked, expectedUntrackedInventory) && requestedLineageOccupied {
+			selectorless := !committedOnlyProvided && !reviewFlagWasProvided(flags, "base-ref") &&
+				!reviewFlagWasProvided(flags, "workspace-overlay") && !reviewFlagWasProvided(flags, "projection")
+			if requestedLineageOccupied && (!untrackedDeclared || selectorless) {
 				store, storeErr := reviewtransaction.CompactAuthoritativeStore(ctx, root, requestedLineage)
 				if storeErr != nil {
 					return fmt.Errorf("open explicit review lineage: %w", storeErr)
 				}
 				record, loadErr := store.LoadContext(ctx)
-				if loadErr == nil {
-					// Only an approved compact authority that still owns its
-					// acknowledgement can resume its immutable terminal target. A
-					// correction-required authority that already froze a non-empty
-					// intended-untracked SELECTION resumes it too while every selected
-					// path remains eligible. Additional unselected paths stay outside
-					// the immutable target and cannot expand a bounded correction: the
-					// exact bound STATUS continuation
-					// `review.capture-correction-plan` itself returns carries no
-					// untracked-scope flags, so demanding a fresh declaration on that
-					// plain re-entry dead-ended the correction lineage and bound the
-					// resulting collect input to a different (live, declaration-less)
-					// target identity than the one the authority is bound to (issue
-					// #3849 and #4435). A frozen EXCLUDE declaration (empty selection)
-					// is left alone here because it is indistinguishable on its own from
-					// "nothing was ever declared"; that path still requires a fresh live
-					// declaration when eligible untracked files exist.
+				if loadErr == nil && selectorless && record.State.InitialSnapshot.Kind == reviewtransaction.TargetBaseDiff {
+					if escalation := record.State.EscalationEvidence(); escalation != nil && escalation.Cause == reviewRejectedValidatorCause {
+						// Re-enter the original committed range, not the validator's fix diff.
+						// STATUS still assesses live HEAD against the rejected candidate.
+						selectedBaseRef, committedRange = record.State.InitialSnapshot.BaseTree, true
+					}
+				}
+				if loadErr == nil && !untrackedDeclared {
 					_, pendingApproval := reviewtransaction.PendingApprovedCompactAcknowledgement(record)
 					resumeCorrectionUntracked := false
 					declaredUntracked := record.State.InitialSnapshot.IntendedUntracked
-					if record.State.State == reviewtransaction.StateCorrectionRequired && len(declaredUntracked) != 0 {
+					if record.State.State == reviewtransaction.StateCorrectionRequired && len(declaredUntracked) == 0 {
+						frozenEmptyCorrectionTarget = &record.State.CurrentSnapshot
+						// A selectorless committed-range re-entry first needs its
+						// frozen base tree to rebuild the correct projection.
+						resumeCorrectionUntracked = frozenEmptyCorrectionTarget.Kind == reviewtransaction.TargetBaseDiff &&
+							selectedBaseRef == "" && !*workspaceOverlay
+					} else if record.State.State == reviewtransaction.StateCorrectionRequired && len(declaredUntracked) != 0 {
+						// Nonempty selections still require every frozen path to remain eligible.
 						inventory, _, inventoryErr := builder.IntendedUntrackedInventory(ctx)
 						if inventoryErr != nil {
 							return reviewPreflightError(inventoryErr)
 						}
 						resumeCorrectionUntracked = reviewUntrackedInventoryContainsSelection(inventory, declaredUntracked)
+					} else if record.State.State == reviewtransaction.StateEscalated && committedRange &&
+						record.State.InitialSnapshot.Kind == reviewtransaction.TargetBaseDiff && len(declaredUntracked) == 0 {
+						// Wait for native STATUS to confirm that this selector still
+						// reaches the rejected candidate's terminal stop.
+						frozenCommittedEscalation = &record
 					}
 					if pendingApproval || resumeCorrectionUntracked {
 						intendedScope = reviewIntendedUntrackedScope{
@@ -990,6 +1028,24 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 						terminal := record.State.CurrentSnapshot
 						pendingApprovedTerminalTarget = &terminal
 					}
+				} else if reviewtransaction.IsCompactAuthorityOperationalFailure(loadErr) {
+					return fmt.Errorf("load explicit review lineage: %w", loadErr)
+				}
+			}
+			if !intendedScope.Declared && requestedLineageOccupied && committedRange && untrackedDeclared &&
+				untrackedScope.value == "exclude" && len(intendedUntracked) == 0 {
+				// Issue #6285: a committed-only lineage that froze an empty untracked
+				// selection reviews a committed range, so later drift of the live
+				// untracked inventory cannot change its target. Replaying the frozen
+				// exclusion must not be refused for a stale inventory digest.
+				store, storeErr := reviewtransaction.CompactAuthoritativeStore(ctx, root, requestedLineage)
+				if storeErr != nil {
+					return fmt.Errorf("open explicit review lineage: %w", storeErr)
+				}
+				record, loadErr := store.LoadContext(ctx)
+				if loadErr == nil && record.State.InitialSnapshot.Kind == reviewtransaction.TargetBaseDiff &&
+					len(record.State.InitialSnapshot.IntendedUntracked) == 0 {
+					intendedScope = reviewIntendedUntrackedScope{Intended: []string{}, Declared: true}
 				} else if reviewtransaction.IsCompactAuthorityOperationalFailure(loadErr) {
 					return fmt.Errorf("load explicit review lineage: %w", loadErr)
 				}
@@ -1013,7 +1069,9 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		}
 		// Issue gentle-pi#569: a caller-authorized committed-range approval
 		// (base-diff, committed-only) must survive a selectorless STATUS
-		// refresh performed only to reach `review.acknowledge-approved`. The
+		// refresh performed only to reach `review.acknowledge-approved`; the
+		// same holds for a committed-range correction_required lineage
+		// re-entered without a selector (gentle-shell#2379). The
 		// caller supplied no --base-ref/--committed-only/--workspace-overlay
 		// of its own, so nothing above already claimed this target; without
 		// this, the default current-changes target above projects an empty
@@ -1108,25 +1166,30 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 					}
 				}
 			}
-			// #3900: a zero-lens START closes approved with a pending
-			// acknowledgement in the same call, and the canonical selectorless
-			// STATUS is the only continuation the orchestrator holds. The one
-			// lineage that START derives for this exact live identity admits, so
-			// STATUS replays its acknowledgement instead of reoffering a START
-			// the store refuses. No sibling authority is read.
-			pendingLineage := ""
+			// An existing continuation in the exact derived START slot takes
+			// precedence over a fresh START. Do not look at unrelated lineages.
+			var continuing reviewtransaction.CompactRecord
 			if requestedLineage == "" {
-				pendingLineage, err = reviewPendingAcknowledgementLineage(ctx, root, liveSnapshot.Identity)
+				continuing, err = reviewStatusContinuationAuthority(ctx, root, liveSnapshot.Identity, *contract)
 				if err != nil {
 					return fmt.Errorf("load pending acknowledgement for negotiated review target: %w", err)
 				}
 			}
-			if pendingLineage != "" {
+			if continuing.State.LineageID != "" {
 				native, liveSnapshot, err = reviewtransaction.AssessTargetStatusWithSnapshot(ctx, root, reviewtransaction.TargetStatusRequest{
-					Target: target, LineageID: pendingLineage, PrePR: prePR,
+					Target: target, LineageID: continuing.State.LineageID, PrePR: prePR,
 				})
 				if err != nil {
 					return fmt.Errorf("assess negotiated review target: %w", err)
+				}
+				// Replaying the selector STATUS can carry exactly the lens
+				// options recovery inherited. They are already frozen, not new
+				// START options to apply. Leave nonmatching options to the guard.
+				if selection := startOptions.LensSelection; selection != nil && continuing.State.Recovery != nil &&
+					native.State == reviewtransaction.StateReviewing && native.Revision == continuing.Revision &&
+					liveSnapshot.Identity == continuing.State.InitialSnapshot.Identity &&
+					selection.Reason == continuing.State.LensSelectionReason && slices.Equal(selection.Lenses, continuing.State.SelectedLenses) {
+					startOptions.LensSelection = nil
 				}
 			} else {
 				native = reviewFreshAtomicTargetStatus(target, liveSnapshot)
@@ -1205,7 +1268,36 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 				return fmt.Errorf("reassess negotiated review target: %w", err)
 			}
 		}
+		// For the same bound correction, the frozen empty selection is the
+		// decision, not a missing live declaration (#6058, #6225).
+		var frozenEmptyTarget *reviewtransaction.Snapshot
+		if native.State == reviewtransaction.StateCorrectionRequired {
+			frozenEmptyTarget = frozenEmptyCorrectionTarget
+		} else if frozenCommittedEscalation != nil && intendedScope.NeedsSelection &&
+			native.State == reviewtransaction.StateEscalated && native.Revision == frozenCommittedEscalation.Revision &&
+			native.Escalation != nil && native.Escalation.Cause == reviewRejectedValidatorCause &&
+			liveSnapshot.CandidateTree == frozenCommittedEscalation.State.CurrentSnapshot.CandidateTree {
+			// The rejected snapshot is the fix diff: its tree identifies the
+			// rejected candidate, but only the initial snapshot names the range.
+			frozenEmptyTarget = &frozenCommittedEscalation.State.InitialSnapshot
+		}
+		// guard:population committed-correction-frozen-exclusion too-loose: only a current, stop-routed target of the bound lineage with the same kind, base, projection, and empty selection can reuse the exclusion. Validator rejection still requires the exact committed candidate above; recovery does not inherit the exclusion.
+		if frozenEmptyTarget != nil && !intendedScope.Declared &&
+			native.Applicability == reviewtransaction.TargetApplicabilityCurrent &&
+			native.LineageID == requestedLineage && native.Action == reviewtransaction.TargetStatusActionStop &&
+			native.Projection.Kind == frozenEmptyTarget.Kind &&
+			native.Projection.BaseTree == frozenEmptyTarget.BaseTree &&
+			native.Projection.Projection == frozenEmptyTarget.Projection &&
+			len(native.Projection.IntendedUntracked) == 0 {
+			intendedScope.Declared = true
+			intendedScope.NeedsSelection = false
+		}
 		result := newReviewTargetStatusResultForContract(native, *contract)
+		if *nonBlockingFindings {
+			if result.NonBlockingFindings, err = reviewStatusNonBlockingFindings(ctx, root, native); err != nil {
+				return err
+			}
+		}
 		result.intendedUntracked = intendedScope
 		result.committedRangeBaseRef = derivedBaseRef
 		result.startOptions = startOptions
@@ -1223,7 +1315,9 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		// that inspects untracked files; the staged branch above never
 		// resolves intendedScope through intendedUntrackedScopeForTarget, so
 		// its Digest stays the zero value and `omitempty` drops the key.
-		result.EligibleUntrackedInventory = intendedScope.Digest
+		if *contract == ReviewIntegrationContractV2 {
+			result.EligibleUntrackedInventory = intendedScope.Digest
+		}
 		// Explicit reviewing resume keeps the immutable scope that the reviewer
 		// artifacts bind, rather than asking live workspace drift to select one.
 		// The same holds when the live target still equals the frozen one: an
@@ -1264,18 +1358,15 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 			}
 			result.Repair = repair
 			// Wave 6 (rdd-closure-disposition-execution / "Reachable Through
-			// the Negotiated Transition Route"): only when the classified
-			// vocabulary above has nothing to offer, mirroring `review repair
+			// the Negotiated Transition Route"): mirrors `review repair
 			// --preflight`'s own read-only prediction (review_repair.go) —
 			// actor/reason stay empty so nothing maintainer-specific is ever
 			// derived here, and a derivation refusal is never propagated (no
 			// eligible edge this round is not a status-assembly error).
-			if repair.Status != reviewtransaction.AuthorityRepairEligible || repair.Candidate == nil {
-				if plan, planErr := reviewtransaction.DeriveAuthorityDispositionPlanAtRepo(ctx, root, "", ""); planErr == nil && reviewtransaction.AdmitAuthorityDispositionClosure(plan) == nil {
-					result.Disposition = &ReviewRepairDispositionProviderInputs{
-						PlanDigest: plan.PlanDigest, AuthorityInventoryRevision: plan.AuthorityInventoryRevision,
-						SeedLineageID: plan.SeedSet[0], SeedExpectedRevision: plan.ExpectedRevisions[plan.SeedSet[0]],
-					}
+			if plan, planErr := reviewtransaction.DeriveAuthorityDispositionPlanAtRepo(ctx, root, "", ""); planErr == nil && reviewtransaction.AdmitAuthorityDispositionClosure(plan) == nil {
+				result.Disposition = &ReviewRepairDispositionProviderInputs{
+					PlanDigest: plan.PlanDigest, AuthorityInventoryRevision: plan.AuthorityInventoryRevision,
+					SeedLineageID: plan.SeedSet[0], SeedExpectedRevision: plan.ExpectedRevisions[plan.SeedSet[0]],
 				}
 			}
 		}
@@ -1283,6 +1374,7 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 			result.Eligibility = newReviewActionEligibility(result)
 		}
 		var compactAuthority *reviewStatusCompactAuthority
+		var blockedProviderRoleDispatch error
 		if *nextTransition {
 			artifacts := []ReviewTransitionArtifact{}
 			repositoryContext := ""
@@ -1330,6 +1422,11 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 							request, requestErr := reviewtransaction.BuildCorrectionPlanRequest(record.State, record.State.CapturePhaseRevision)
 							if requestErr != nil {
 								artifactErr = requestErr
+								if errors.Is(requestErr, reviewtransaction.ErrCorrectionPlanRequestUnbuildable) {
+									if eligibility, err := reviewtransaction.InspectCompactPristineAbandonment(ctx, root, native.LineageID); err == nil {
+										correctionReleaseEligibility = &eligibility
+									}
+								}
 							} else {
 								correctionRequest = &request
 							}
@@ -1414,7 +1511,11 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 								} else {
 									captureContext, artifactErr = newReviewCaptureContext(record.State, record.State.CapturePhaseRevision, frozen)
 									if artifactErr == nil && result.Frozen != nil {
-										result.Frozen.ChangedPathManifestSHA256, artifactErr = frozenManifestDigestForProjection(frozen.ChangedPathManifest, result.Projection.Paths)
+										digest, digestErr := frozenManifestDigestForProjection(frozen.ChangedPathManifest, result.Projection.Paths)
+										artifactErr = digestErr
+										if *contract == ReviewIntegrationContractV2 {
+											result.Frozen.ChangedPathManifestSHA256 = digest
+										}
 									}
 								}
 							}
@@ -1427,6 +1528,7 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 							// transport; the pi host relay collects the same roles
 							// through the printed materialize + submission route.
 							// Both discover pending roles identically here.
+							var dispatchErr error
 							if runtime == "" && record.State.RuntimeAgent != "" {
 								// The lineage froze its runtime at START, so a STATUS
 								// that omits --agent still binds every lens, refuter,
@@ -1434,11 +1536,15 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 								// under its relay handshake, else the frozen one
 								// (#3805, #4808). A record without the field keeps
 								// the manual route.
-								if recorded, recordedErr := reviewRuntimeWithImmutableTransport(string(reviewEffectiveRuntime("", record.State.RuntimeAgent))); recordedErr == nil {
+								recorded, recordedErr := reviewRuntimeWithImmutableTransport(string(reviewEffectiveRuntime("", record.State.RuntimeAgent)))
+								if recordedErr == nil {
 									runtime = recorded
+								} else if *contract == ReviewIntegrationContractV2 && errors.Is(recordedErr, errReviewOpenCode241Dispatch) {
+									// Discover pending non-lens roles without enabling Task dispatch.
+									dispatchErr = recordedErr
 								}
 							}
-							providerRoleHost := runtime == model.AgentOpenCode || reviewProviderHostRelayMaterializeRuntime(runtime) || reviewProviderCaptureRuntime(runtime)
+							providerRoleHost := dispatchErr != nil || runtime == model.AgentOpenCode || reviewProviderHostRelayMaterializeRuntime(runtime) || reviewProviderCaptureRuntime(runtime)
 							if providerRoleHost && record.State.State == reviewtransaction.StateReviewing && len(artifacts) == len(record.State.SelectedLenses) {
 								_, readErr := readCapturedProviderRefuterResult(ctx, root, store.Dir, record.State, record.State.CapturePhaseRevision)
 								switch {
@@ -1488,6 +1594,10 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 									// unverifiable evidence, never silent continuation.
 									artifactErr = readErr
 								}
+							}
+							if dispatchErr != nil && providerRole != "" {
+								blockedProviderRoleDispatch = dispatchErr
+								providerRole = ""
 							}
 						}
 					}
@@ -1555,7 +1665,7 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		// per-request bump is needed here anymore.
 		if intendedScope.NeedsSelection &&
 			(result.NextTransition == nil || result.NextTransition.Kind != reviewNextTransitionStop || result.NextTransition.ReasonCode != "rdd_disabled") {
-			transition := reviewIntendedUntrackedCollection(result, intendedScope, runtime)
+			transition := reviewIntendedUntrackedCollection(result, intendedScope, runtime, requestedLineage)
 			result.NextTransition = &transition
 		}
 		// v1 envelopes keep their pinned schema; only v2 projects the root action.
@@ -1565,11 +1675,23 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		if err := reviewStatusStartOptionsUnapplied(startOptions, result.NextTransition, *contract); err != nil {
 			return reviewPreflightError(err)
 		}
+		// Keep the ordinary selector, budget, evidence and terminal routing.
+		// Only a pending role whose Task was withheld replaces the manual stop.
+		if blockedProviderRoleDispatch != nil && result.NextTransition != nil && result.NextTransition.ReasonCode == "manual_intervention_required" {
+			return reviewPreflightRefusal(reviewImmutableTransportUnsupportedReason, blockedProviderRoleDispatch)
+		}
 		if *contract == ReviewIntegrationContractV2 && result.NextTransition != nil {
 			// The forecast is structural only: it rides the v2 envelope's
 			// `forecast` field and is never narrated to stderr, because a
 			// successful negotiated operation must stay byte-silent there.
 			forecast := newReviewForecast(*result.NextTransition)
+			if result.NextTransition.Kind == reviewNextTransitionStop && result.NextTransition.ReasonCode == "native_stop_required" &&
+				result.rddMode.Enabled() && native.Action == reviewtransaction.TargetStatusActionStop &&
+				result.Applicability == reviewtransaction.TargetApplicabilityCurrent &&
+				requestedLineage != "" && result.Authority != nil && requestedLineage == result.Authority.LineageID &&
+				result.Escalation != nil && result.Escalation.Cause == reviewRejectedValidatorCause {
+				forecast.Steps[0].Description += ". " + reviewRejectedValidatorPreflightGuidance(root, "this STATUS's authority.lineage_id and authority.revision")
+			}
 			result.Forecast = &forecast
 		}
 		var validationErr error
@@ -1581,6 +1703,25 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 		if validationErr != nil {
 			return fmt.Errorf("validate negotiated review status: %w", validationErr)
 		}
+		if *contract == ReviewIntegrationContractV1 {
+			// Keep disposition available for routing/validation above, but the
+			// frozen v1 wire contract has no disposition field.
+			result.Disposition = nil
+			// Validate the full manifest identity before projecting the frozen
+			// v1 wire shape. Never alter the stored evidence or routing inputs.
+			if result.NextTransition != nil && result.NextTransition.Collect != nil {
+				for index := range result.NextTransition.Collect.Inputs {
+					input := &result.NextTransition.Collect.Inputs[index]
+					if input.ChangedPathManifest != nil {
+						manifest := append([]reviewtransaction.ChangedPathManifestEntry{}, (*input.ChangedPathManifest)...)
+						for entry := range manifest {
+							manifest[entry].Generated = false
+						}
+						input.ChangedPathManifest = &manifest
+					}
+				}
+			}
+		}
 		return encodeReviewJSON(stdout, result)
 	}
 	if reviewStatusStartOptionsDeclared(args) {
@@ -1588,6 +1729,9 @@ func runReviewStatus(ctx context.Context, args []string, stdout io.Writer) error
 	}
 	if *actionEligibility || *nextTransition {
 		return errors.New(reviewContractRequiredForActionEligibilityReason)
+	}
+	if *nonBlockingFindings {
+		return errors.New(reviewNonBlockingFindingsRequiresContractReason)
 	}
 	if strings.TrimSpace(*runtimeAgent) != "" || strings.TrimSpace(*repositoryContextHandle) != "" || strings.TrimSpace(*baseRef) != "" || strings.TrimSpace(*baseTree) != "" || committedOnlyProvided || *workspaceOverlay || *projection != string(reviewtransaction.ProjectionWorkspace) || *gate != string(reviewtransaction.GatePreCommit) || *recoverySuccessor != "" || *recoveryReason != "" || *recoveryActor != "" || *recoveryAuthorization != "" || *repairActor != "" || *repairReason != "" || *repairAuthorization != "" || reviewIntendedUntrackedDeclared(untrackedScope, intendedUntracked, expectedUntrackedInventory) {
 		return errors.New(reviewStatusTargetSelectorsRequireContractReason)
@@ -1869,7 +2013,7 @@ func RunReviewRecover(args []string, stdout io.Writer) error {
 	// overrides inheritance, so the successor target derives from the exact
 	// selection STATUS authorized rather than from the predecessor alone.
 	declaredSelection := reviewIntendedUntrackedDeclared(untrackedScope, intendedUntracked, expectedUntrackedInventory)
-	currentChangesSuccessor := !*releaseScope && !*committedOnly && !stagedScopeOverlay && !overlay
+	currentChangesSuccessor := !*releaseScope && !*committedOnly && !stagedScopeOverlay && !overlay && !baseDiff
 	if declaredSelection && !currentChangesSuccessor {
 		return errors.New("intended-untracked selection requires a current-changes recovery; rerun `gentle-ai review recover` without --untracked-scope, --intended-untracked, and --expected-untracked-inventory")
 	}
@@ -1904,6 +2048,10 @@ func RunReviewRecover(args []string, stdout io.Writer) error {
 		if target.BaseRef == "" {
 			target.BaseRef = predecessorRecord.State.InitialSnapshot.BaseTree
 		}
+	} else if baseDiff {
+		// Issues #5038/#5420: a base-diff predecessor recovered without a base
+		// selector keeps its frozen base tree, as an overlay predecessor does.
+		target.Kind, target.BaseRef = reviewtransaction.TargetBaseDiff, predecessorRecord.State.InitialSnapshot.BaseTree
 	}
 	var snapshot reviewtransaction.Snapshot
 	if *releaseScope {
@@ -2210,12 +2358,6 @@ func RunReviewInvalidate(args []string, stdout io.Writer) error {
 	}
 	record, loadErr := compact.Load()
 	if loadErr == nil {
-		legacy, legacyErr := reviewtransaction.AuthoritativeStore(context.Background(), root, *lineage)
-		if legacyErr == nil {
-			if _, legacyLoadErr := legacy.LoadChain(); legacyLoadErr == nil {
-				return errors.New("review authority is ambiguous across compact v2 and legacy v1 stores")
-			}
-		}
 		approvedInvalidation := record.State.State == reviewtransaction.StateApproved ||
 			record.State.State == reviewtransaction.StateInvalidated && record.State.InvalidationEvidence != nil
 		if approvedInvalidation {
@@ -2250,25 +2392,7 @@ func RunReviewInvalidate(args []string, stdout io.Writer) error {
 		}
 		return encodeReviewJSON(stdout, ReviewInvalidateResult{Operation: "review/invalidate", LineageID: state.LineageID, State: state.State, StoreRevision: revision})
 	}
-	if !errors.Is(loadErr, os.ErrNotExist) {
-		return fmt.Errorf("load explicit compact review lineage: %w", loadErr)
-	}
-	if strings.TrimSpace(*reason) == "" {
-		return errors.New("legacy review invalidation requires --reason")
-	}
-	legacy, err := reviewtransaction.AuthoritativeStore(context.Background(), root, *lineage)
-	if err != nil {
-		return err
-	}
-	chain, err := legacy.LoadChain()
-	if err != nil {
-		return fmt.Errorf("load explicit review lineage: %w", err)
-	}
-	revision, err := legacy.InvalidatePristine(*expected, *reason, chain.Records[len(chain.Records)-1].Transaction.Snapshot)
-	if err != nil {
-		return err
-	}
-	return encodeReviewJSON(stdout, ReviewInvalidateResult{Operation: "review/invalidate", LineageID: *lineage, State: reviewtransaction.StateInvalidated, StoreRevision: revision})
+	return fmt.Errorf("load explicit compact review lineage: %w", loadErr)
 }
 
 func runReviewFacadeStart(ctx context.Context, args []string, stdout io.Writer) error {
@@ -2473,11 +2597,46 @@ func runReviewFacadeStart(ctx context.Context, args []string, stdout io.Writer) 
 			fmt.Errorf("review start without --contract cannot produce a completable review because its %d selected lens(es) require repository_context, which only the negotiated contract form publishes; rerun with `gentle-ai review start %s` instead",
 				len(lenses), strings.TrimPrefix(reviewNegotiatedStartCommand(snapshot, *runtimeAgent), "gentle-ai review start ")))
 	}
-	// The candidate is frozen and the tier is classified, so this is the one
-	// point where the kill switch can stop a start and consent can name the real
-	// reason. Nothing has been persisted yet, so refusing here leaves no
-	// authority behind.
-	if err := authorizeReviewStart(ctx, root, assessment, consentMode, negotiated, *runtimeAgent); err != nil {
+	// Freeze and check one request before any consent question (#4790). If
+	// START proceeds, the same request is used at the atomic write boundary.
+	prepare := func() (reviewtransaction.CompactAtomicStartRequest, error) {
+		request, err := prepareReviewFacadeCompactAtomicStartFor(ctx, root, strings.TrimSpace(*lineage), strings.TrimSpace(*policySource), target, snapshot, assessment, changedLines, lenses, reviewLensSelectionReason(selection), startRuntime)
+		if err != nil {
+			return reviewtransaction.CompactAtomicStartRequest{}, reviewPreflightError(fmt.Errorf("prepare compact atomic facade review: %w", err))
+		}
+		// Charge the frozen request context against the same evidence budget.
+		if requestContext != "" {
+			if err := request.State.FreezeRequestContext(requestContext); err != nil {
+				return reviewtransaction.CompactAtomicStartRequest{}, reviewPreflightError(fmt.Errorf("freeze review request context: %w", err))
+			}
+			request.Binding.RequestContextHash = request.State.RequestContextHash
+		}
+		if escalation != nil {
+			if err := request.State.FreezeAgentEscalation(*escalation); err != nil {
+				return reviewtransaction.CompactAtomicStartRequest{}, reviewPreflightError(fmt.Errorf("freeze review agent escalation: %w", err))
+			}
+			frozen := *escalation
+			request.Binding.AgentEscalation = &frozen
+		}
+		request.Binding.LensSelectionReason = request.State.LensSelectionReason
+		// A resume keeps the lens selection its active lineage froze: an agent
+		// that names another selection while resuming replays that lineage
+		// instead of hitting atomic_start_conflict (gentle-shell#1207).
+		if requestedLineage := strings.TrimSpace(*lineage); requestedLineage != "" {
+			if _, active, loadErr := discoverCompactFacadeReview(ctx, root, requestedLineage, false); loadErr == nil {
+				request.AdoptFrozenLensSelection(active)
+			}
+		}
+		// #1854: the atomic commit reports a requested trace's committed-but-
+		// degraded outcome for both reviewed and zero-lens candidates.
+		request.TracePath = strings.TrimSpace(*tracePath)
+		if err := reviewLensContextCompactAtomicStartBudgetRefusal(ctx, root, request); err != nil {
+			return reviewtransaction.CompactAtomicStartRequest{}, err
+		}
+		return request, nil
+	}
+	request, err := authorizeReviewStart(ctx, root, assessment, consentMode, negotiated, *runtimeAgent, prepare)
+	if err != nil {
 		if errors.Is(err, errReviewConsentQuestionRequired) {
 			// The caller declared it can relay a blocking question, so the
 			// typed question IS this start's response. Nothing has been
@@ -2516,42 +2675,6 @@ func runReviewFacadeStart(ctx context.Context, args []string, stdout io.Writer) 
 	// routing; explicit compatibility owners remain responsible for any manual
 	// inspection or disposition.
 	{
-		request, err := prepareReviewFacadeCompactAtomicStartFor(ctx, root, strings.TrimSpace(*lineage), strings.TrimSpace(*policySource), target, snapshot, assessment, changedLines, lenses, reviewLensSelectionReason(selection), startRuntime)
-		if err != nil {
-			return reviewPreflightError(fmt.Errorf("prepare compact atomic facade review: %w", err))
-		}
-		// The request is frozen before the budget probe below, so a request
-		// that cannot fit beside the evidence is refused before authority.
-		if requestContext != "" {
-			if err := request.State.FreezeRequestContext(requestContext); err != nil {
-				return reviewPreflightError(fmt.Errorf("freeze review request context: %w", err))
-			}
-			request.Binding.RequestContextHash = request.State.RequestContextHash
-		}
-		if escalation != nil {
-			if err := request.State.FreezeAgentEscalation(*escalation); err != nil {
-				return reviewPreflightError(fmt.Errorf("freeze review agent escalation: %w", err))
-			}
-			frozen := *escalation
-			request.Binding.AgentEscalation = &frozen
-		}
-		request.Binding.LensSelectionReason = request.State.LensSelectionReason
-		// A resume keeps the lens selection its active lineage froze: an agent
-		// that names another selection while resuming replays that lineage
-		// instead of hitting atomic_start_conflict (gentle-shell#1207).
-		if requestedLineage := strings.TrimSpace(*lineage); requestedLineage != "" {
-			if _, active, loadErr := discoverCompactFacadeReview(ctx, root, requestedLineage, false); loadErr == nil {
-				request.AdoptFrozenLensSelection(active)
-			}
-		}
-		// #1854: threaded through so the exact atomic START commit below can
-		// also report a requested trace's committed-but-degraded outcome,
-		// not only the zero-lens completion commit further down.
-		request.TracePath = strings.TrimSpace(*tracePath)
-		if err := reviewLensContextCompactAtomicStartBudgetRefusal(ctx, root, request); err != nil {
-			return err
-		}
-
 		// Compact budget/context preflight completes before the live snapshot is
 		// revalidated and before the one exact create-or-replay call.
 		var frozenContext *reviewtransaction.FrozenCandidateContext
@@ -3022,17 +3145,18 @@ func (result facadeValidationResult) compact(fixDeltaHash string, findingIDs []s
 	if result.TargetedValidationRequestHash != request.RequestHash || result.CorrectionTargetIdentity != request.CorrectionTargetIdentity {
 		return reviewtransaction.ScopedValidationResult{}, errors.New("targeted validation result does not bind the provider-owned correction request") // refusal:by-design operator-knowledge: the external validator must echo both bindings from the provider-owned request
 	}
-	if result.FollowUps == nil {
-		result.FollowUps = []reviewtransaction.FollowUp{}
-	}
+	// Inspection gates admission above; only the compact check evidence is
+	// retained. Hash that same projection rather than the provider wire shape.
+	evidence := reviewProviderTargetedValidatorEvidence(result)
+	originalDigest, regressionDigest := evidence.CheckDigests()
 	return reviewtransaction.ScopedValidationResult{
-		LedgerIDs: append([]string(nil), findingIDs...), FixCausedFindings: []reviewtransaction.Finding{}, FollowUps: result.FollowUps,
+		LedgerIDs: append([]string(nil), findingIDs...), FixCausedFindings: []reviewtransaction.Finding{}, FollowUps: evidence.FollowUps,
 		TargetedValidationRequestHash: request.RequestHash, CorrectionTargetIdentity: request.CorrectionTargetIdentity,
 		OriginalCriteria: reviewtransaction.ValidationCheck{
-			EvidenceHash: facadeValueHash("original-criteria", result.OriginalCriteria), FixDeltaHash: fixDeltaHash, Passed: result.OriginalCriteria.Passed,
+			EvidenceHash: originalDigest, FixDeltaHash: fixDeltaHash, Passed: evidence.OriginalCriteria.Passed,
 		},
 		CorrectionRegression: reviewtransaction.ValidationCheck{
-			EvidenceHash: facadeValueHash("correction-regression", result.CorrectionRegression), FixDeltaHash: fixDeltaHash, Passed: result.CorrectionRegression.Passed,
+			EvidenceHash: regressionDigest, FixDeltaHash: fixDeltaHash, Passed: evidence.CorrectionRegression.Passed,
 		},
 	}, nil
 }

@@ -55,7 +55,10 @@ func userKernelIdentity(fields map[string]string, uid int) error {
 }
 
 func userKernelStatus(status string, uid int) error {
-	if uid <= 0 || runtime.GOARCH != "amd64" {
+	if runtime.GOARCH != "amd64" {
+		return privateError("unavailable", userUnsupportedHost("Linux "+runtime.GOARCH))
+	}
+	if uid <= 0 {
 		return privateError("unavailable", errors.New("Linux amd64 non-root user required"))
 	}
 	fields, err := userKernelFields(status)
@@ -70,7 +73,7 @@ func userKernelStatus(status string, uid int) error {
 // reachable through the entry kernel checks after RootRiskAccepted() held.
 func userKernelStatusRoot(status string) error {
 	if runtime.GOARCH != "amd64" {
-		return privateError("unavailable", errors.New("Linux amd64 non-root user required"))
+		return privateError("unavailable", userUnsupportedHost("Linux "+runtime.GOARCH))
 	}
 	fields, err := userKernelFields(status)
 	if err != nil {
@@ -107,26 +110,87 @@ func UserKernelCheck() error {
 	return privateKernel() // Real mount, membership, cgroup2 statfs and exact leaf limits.
 }
 
+// ValidateUserInstall runs before any download (InspectUserInstall calls it
+// for the TUI confirmation and again inside the install flow), so unsupported
+// architectures and noexec targets are refused here with their exact condition.
 func ValidateUserInstall(req UserInstallRequest) error {
-	return userValidateInstall(req)
+	if err := userHostPlatform(runtime.GOARCH); err != nil {
+		return err
+	}
+	if err := userValidateInstall(req); err != nil {
+		return err
+	}
+	return userExecutableMount(filepath.Dir(req.Destination), unix.Statfs)
 }
 
 func InspectUserInstall(req UserInstallRequest) (string, error) {
 	return userInspectInstall(req)
 }
 
+// userRuntimeDirEnv returns XDG_RUNTIME_DIR without one trailing slash, the
+// form WSL2 exports ("/run/user/UID/"). Every other spelling is kept as given,
+// so callers still refuse anything but the exact runtime directory.
+func userRuntimeDirEnv() string {
+	value := os.Getenv("XDG_RUNTIME_DIR")
+	if len(value) > 1 {
+		value = strings.TrimSuffix(value, "/")
+	}
+	return value
+}
+
+// userManagerRemedy is how an operator gets the delegated user manager the
+// probe needs; the installer itself never creates a delegation.
+const userManagerRemedy = "start the systemd user manager by logging in through a systemd session (desktop, console or ssh with pam_systemd) or run `loginctl enable-linger $USER`; on WSL set `[boot] systemd=true` in /etc/wsl.conf and run `wsl --shutdown`"
+
+// userRuntimeDirCheck names which XDG_RUNTIME_DIR condition failed and the
+// exact value expected; the leading clause is the stable refusal callers match.
+func userRuntimeDirCheck(value, expected string) error {
+	if value == expected {
+		return nil
+	}
+	const refused = "set XDG_RUNTIME_DIR to your existing /run/user/UID; delegated user manager required"
+	if value == "" {
+		return fmt.Errorf("%s: XDG_RUNTIME_DIR is unset, expected %q; log in through a systemd session (pam_systemd exports it)", refused, expected)
+	}
+	return fmt.Errorf("%s: XDG_RUNTIME_DIR is %q, expected %q; a su or sudo shell keeps another user's value, so log in as this user directly", refused, value, expected)
+}
+
+// userBusSocketCheck requires the user-manager bus to be an existing socket
+// owned by uid and names the condition that failed.
+func userBusSocketCheck(bus string, uid int) error {
+	condition := ""
+	info, err := os.Lstat(bus)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		condition = "does not exist"
+	case err != nil:
+		condition = "cannot be inspected (" + err.Error() + ")"
+	case info.Mode()&os.ModeSocket == 0:
+		condition = "is not a socket"
+	case info.Sys().(*syscall.Stat_t).Uid != uint32(uid):
+		condition = "is not owned by you"
+	default:
+		return nil
+	}
+	return fmt.Errorf("existing user-manager bus unavailable; no delegation is created automatically: %s %s; %s", bus, condition, userManagerRemedy)
+}
+
 func userBusEnvironment() ([]string, error) {
 	runtimeDir := "/run/user/" + strconv.Itoa(os.Getuid())
-	if os.Getenv("XDG_RUNTIME_DIR") != runtimeDir {
-		return nil, errors.New("set XDG_RUNTIME_DIR to your existing /run/user/UID; delegated user manager required")
-	}
-	if _, err := privateDirectory(runtimeDir); err != nil {
+	if err := userRuntimeDirCheck(userRuntimeDirEnv(), runtimeDir); err != nil {
 		return nil, err
 	}
+	if _, err := privateDirectory(runtimeDir); err != nil {
+		var private *PrivateRuntimeError
+		var cause error
+		if errors.As(err, &private) {
+			cause = private.Cause
+		}
+		return nil, privateError("filesystem", errors.Join(fmt.Errorf("user runtime directory %s is missing or not a private 0700 directory owned by you; %s", runtimeDir, userManagerRemedy), cause))
+	}
 	bus := filepath.Join(runtimeDir, "bus")
-	info, err := os.Lstat(bus)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return nil, errors.New("existing user-manager bus unavailable; no delegation is created automatically")
+	if err := userBusSocketCheck(bus, os.Getuid()); err != nil {
+		return nil, err
 	}
 	home := os.Getenv("HOME")
 	if err := privateNativeHome(home); err != nil {
@@ -140,7 +204,13 @@ func userManagerProbe(ctx context.Context) *exec.Cmd {
 }
 
 func userManagerVersion(version []byte) error {
-	refused := errors.New("existing systemd user manager version >=254 required")
+	found := strings.TrimSpace(string(version))
+	if len(found) > 64 {
+		found = found[:64] + "..."
+	} else if found == "" {
+		found = "(none)"
+	}
+	refused := fmt.Errorf("existing systemd user manager version >=254 required: found %q; use a distribution that ships systemd 254 or newer (for example Ubuntu 24.04 or Debian 13)", found)
 	value := strings.TrimSuffix(string(version), "\n")
 	if value == "" || len(version) > 4096 {
 		return refused
@@ -203,7 +273,7 @@ func userServiceWithPlan(ctx context.Context, self string, args []string, stdin 
 	probe.Env = env
 	version, err := probe.Output()
 	if err != nil {
-		return fmt.Errorf("read existing systemd user manager version: %w", err)
+		return fmt.Errorf("read existing systemd user manager version: %w; %s", err, userManagerRemedy)
 	}
 	if err := userManagerVersion(version); err != nil {
 		return err
@@ -235,11 +305,10 @@ func userServiceWithPlan(ctx context.Context, self string, args []string, stdin 
 			resultErr = failure
 		}
 	}()
-	env = append(env, "GENTLE_SHELL_UNIT="+unit, "GENTLE_SHELL_UNIT_RECEIPT="+filepath.Join(receiptDir, "kernel.json"))
-	env = append(env, userProgressEnvironment(ctx)...)
-	// The unit sees only this list: forward the registry, reconfigure and
-	// Main fallback intents explicitly or the worker silently loses them.
-	env = append(env, userServiceIntentEnvironment(os.Getenv("HOME"))...)
+	env, err = userUnitEnvironment(ctx, env, unit, filepath.Join(receiptDir, "kernel.json"))
+	if err != nil {
+		return err
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -275,6 +344,29 @@ func userServiceWithPlan(ctx context.Context, self string, args []string, stdin 
 	readbackErr := userUnitReadback(filepath.Join(receiptDir, "kernel.json"))
 	terminated = readbackErr == nil
 	return userServiceResult(runErr, readbackErr)
+}
+
+// userUnitEnvironment is the `env -i` allowlist of the delegated user unit: the
+// unit sees only this list.
+func userUnitEnvironment(ctx context.Context, env []string, unit, receipt string) ([]string, error) {
+	env = append(env, "GENTLE_SHELL_UNIT="+unit, "GENTLE_SHELL_UNIT_RECEIPT="+receipt)
+	env = append(env, userProgressEnvironment(ctx)...)
+	// The desktop-host marker rides inside the `env -i` allowlist, or the
+	// supervised gentle-pi publishes no feed for the phone Stats cards (#6472).
+	env = append(env, userInteractiveHostEnvironment()...)
+	// Forward the registry, reconfigure and Main fallback intents explicitly
+	// or the worker silently loses them.
+	env = append(env, userServiceIntentEnvironment(os.Getenv("HOME"))...)
+	// The configured unit budget (gentle-ai shell limits) rides in the unit
+	// environment so the inner leaf check verifies the same values.
+	limitsEnv, err := userUnitLimitsEnvironment(os.Getenv("HOME"))
+	if err != nil {
+		return nil, err
+	}
+	env = append(env, limitsEnv...)
+	// A launch also carries its shared-memory decision, made here outside the
+	// unit: a server started inside it would die with the unit.
+	return append(env, userEngramContextEnv(ctx)...), nil
 }
 
 func userServiceResult(runErr, readbackErr error) error {
@@ -460,7 +552,7 @@ func RunUserEntry(ctx context.Context, self string, args []string, stdin io.Read
 		if err != nil {
 			return err
 		}
-		if fresh {
+		if userNativeInstallDispatch(fresh) {
 			return userNativeInstall(ctx, self, args[1:], req, stdin, stdout, stderr)
 		}
 	}
@@ -486,7 +578,7 @@ func RunUserEntry(ctx context.Context, self string, args []string, stdin io.Read
 			// no user manager to inherit and none is created.
 			return rootSystemService(ctx, self, forward, stdin, stdout, stderr)
 		}
-		return userService(ctx, self, forward, stdin, stdout, stderr)
+		return userService(userEngramLaunchContext(ctx, args), self, forward, stdin, stdout, stderr)
 	}
 	if err := userRecordUnit(); err != nil {
 		return err
@@ -600,4 +692,20 @@ func userKillGroup(pgid int, sig syscall.Signal) error {
 // ESRCH answer means the group already emptied.
 func privateReapRun(_ int, _ error, kill func() error) error {
 	return kill()
+}
+
+// userNativeInstallEnabled gates the native coordinator for fresh Separate
+// installs. Its guards require an empty capability bounding set and no
+// supplementary groups, which an ordinary user under a systemd user manager
+// cannot meet: the coordinator unit exits 218 on CapabilityBoundingSet=, and
+// the namespace guard refuses the user's groups. Fresh installs therefore keep
+// the legacy worker, which installs end to end, until the native path supports
+// ordinary users. A variable rather than a constant keeps the native path
+// reachable for its own tests and the dead-code ratchet.
+var userNativeInstallEnabled = false
+
+// userNativeInstallDispatch reports whether an install takes the native
+// coordinator instead of the legacy worker.
+func userNativeInstallDispatch(fresh bool) bool {
+	return fresh && userNativeInstallEnabled
 }

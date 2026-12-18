@@ -2,6 +2,7 @@ package persona
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,18 +10,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/antigravity"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/claude"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/codex"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/hermes"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/kilocode"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/kimi"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/openclaw"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/opencode"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/assets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/filemerge"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/antigravity"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/claude"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codex"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/hermes"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/kilocode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/kimi"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/openclaw"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/opencode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/assets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/system"
 )
 
 func antigravityAdapter() agents.Adapter { return antigravity.NewAdapter() }
@@ -604,6 +606,40 @@ func TestInjectClaudeNeutralWritesNeutralOutputStyleAndSettings(t *testing.T) {
 	}
 }
 
+// TestInjectClaudeNeutralReturnsRetiredStyleRemovalFailure pins the contract
+// the install/sync rollback boundary depends on: a failed removal of the
+// retired output style is returned to the caller instead of being swallowed.
+func TestInjectClaudeNeutralReturnsRetiredStyleRemovalFailure(t *testing.T) {
+	home := t.TempDir()
+	stylesDir := filepath.Join(home, ".claude", "output-styles")
+	if err := os.MkdirAll(stylesDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	gentlemanPath := filepath.Join(stylesDir, "gentleman.md")
+	if err := os.WriteFile(gentlemanPath, []byte("gentleman style"), 0o644); err != nil {
+		t.Fatalf("WriteFile(gentleman) error = %v", err)
+	}
+
+	injected := errors.New("injected remove failure")
+	SetRemoveForTest(t, func(path string) error {
+		if path == gentlemanPath {
+			return injected
+		}
+		return os.Remove(path)
+	})
+
+	_, err := Inject(home, claudeAdapter(), model.PersonaNeutral)
+	if !errors.Is(err, injected) {
+		t.Fatalf("Inject() error = %v, want wrapped injected remove failure", err)
+	}
+	if !strings.Contains(err.Error(), "remove retired output style") {
+		t.Fatalf("Inject() error = %q, want retired output style context", err)
+	}
+	if _, statErr := os.Stat(gentlemanPath); statErr != nil {
+		t.Fatalf("retired gentleman output style should remain after failed removal, stat err=%v", statErr)
+	}
+}
+
 func TestInjectCustomClaudeDoesNothing(t *testing.T) {
 	home := t.TempDir()
 
@@ -734,7 +770,9 @@ func TestInjectOpenCodeGentlemanWritesAgentsFile(t *testing.T) {
 
 func TestInjectAntigravityGentlemanWritesMarkedPersonaSection(t *testing.T) {
 	home := t.TempDir()
-	promptPath := filepath.Join(home, ".gemini", "GEMINI.md")
+	// Antigravity stages guidance outside GEMINI.md; antigravityrules
+	// publishes the marker sections as agy rules (#5676, #5608).
+	promptPath := antigravityAdapter().SystemPromptFile(home)
 	if err := os.MkdirAll(filepath.Dir(promptPath), 0o755); err != nil {
 		t.Fatalf("MkdirAll() error = %v", err)
 	}
@@ -762,7 +800,7 @@ func TestInjectAntigravityGentlemanWritesMarkedPersonaSection(t *testing.T) {
 		"<!-- /gentle-ai:persona -->",
 	} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("GEMINI.md missing %q; got:\n%s", want, text)
+			t.Fatalf("staged prompt missing %q; got:\n%s", want, text)
 		}
 	}
 
@@ -780,6 +818,9 @@ func TestInjectAntigravityGentlemanWritesMarkedPersonaSection(t *testing.T) {
 	}
 	if got := strings.Count(string(content), "<!-- gentle-ai:persona -->"); got != 1 {
 		t.Fatalf("persona marker count = %d, want 1", got)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "GEMINI.md")); !os.IsNotExist(err) {
+		t.Fatalf("Antigravity persona must not write GEMINI.md; stat err = %v", err)
 	}
 }
 
@@ -1611,7 +1652,7 @@ func TestInjectGeminiGentlemanWritesSystemPromptWithRealContent(t *testing.T) {
 		t.Fatal("Inject(gemini, gentleman) changed = false")
 	}
 
-	path := filepath.Join(home, ".gemini", "GEMINI.md")
+	path := geminiAdapter.SystemPromptFile(home)
 	content, readErr := os.ReadFile(path)
 	if readErr != nil {
 		t.Fatalf("ReadFile(%q) error = %v", path, readErr)
@@ -3430,7 +3471,7 @@ func TestInjectHermesGentlemanWritesSOULMD(t *testing.T) {
 		t.Fatal("Inject(hermes, gentleman) changed = false")
 	}
 
-	soulPath := filepath.Join(home, ".hermes", "SOUL.md")
+	soulPath := filepath.Join(system.HermesConfigDir(home), "SOUL.md")
 	content, err := os.ReadFile(soulPath)
 	if err != nil {
 		t.Fatalf("ReadFile(SOUL.md) error = %v", err)
@@ -3465,7 +3506,7 @@ func TestInjectHermesNeutralWritesSOULMD(t *testing.T) {
 		t.Fatal("Inject(hermes, neutral) changed = false")
 	}
 
-	soulPath := filepath.Join(home, ".hermes", "SOUL.md")
+	soulPath := filepath.Join(system.HermesConfigDir(home), "SOUL.md")
 	content, err := os.ReadFile(soulPath)
 	if err != nil {
 		t.Fatalf("ReadFile(SOUL.md) error = %v", err)

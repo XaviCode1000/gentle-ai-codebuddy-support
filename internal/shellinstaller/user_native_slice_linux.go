@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -35,8 +36,11 @@ func userNativeSliceName(name string) bool {
 	return err == nil && strings.ToLower(token) == token
 }
 
+// The native slice carries the default budget: its units have no
+// GENTLE_SHELL_UNIT_LIMITS entry, so their leaf check expects the defaults.
 func userNativeSliceCreateArgs(name string) []string {
-	return []string{"--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", name, "fail", "5", "MemoryMax", "t", "3221225472", "MemorySwapMax", "t", "0", "CPUQuotaPerSecUSec", "t", "1000000", "CPUQuotaPeriodUSec", "t", "100000", "TasksMax", "t", "64", "0"}
+	limits := DefaultUserUnitLimits()
+	return []string{"--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", name, "fail", "5", "MemoryMax", "t", strconv.FormatUint(limits.MemoryMaxBytes, 10), "MemorySwapMax", "t", strconv.FormatUint(limits.SwapMaxBytes, 10), "CPUQuotaPerSecUSec", "t", strconv.FormatUint(limits.CPUs*1000000, 10), "CPUQuotaPeriodUSec", "t", strconv.FormatUint(userUnitCPUPeriodUSec, 10), "TasksMax", "t", strconv.FormatUint(limits.TasksMax, 10), "0"}
 }
 
 func newUserNativeSlice(ctx context.Context) (*userNativeSlice, error) {
@@ -57,11 +61,11 @@ func newUserNativeSlice(ctx context.Context) (*userNativeSlice, error) {
 		return nil, err
 	}
 	s := &userNativeSlice{env: env, tools: map[string]string{}}
-	s.runtimeIdentity, err = userIdentity(os.Getenv("XDG_RUNTIME_DIR"))
+	s.runtimeIdentity, err = userIdentity(userRuntimeDirEnv())
 	if err != nil {
 		return nil, err
 	}
-	socket, err := os.Lstat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus"))
+	socket, err := os.Lstat(filepath.Join(userRuntimeDirEnv(), "bus"))
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +130,11 @@ func (s *userNativeSlice) run(ctx context.Context, tool string, args ...string) 
 	if err != nil || !reflect.DeepEqual(env, s.env) {
 		return "", privateError("preimage", err)
 	}
-	identity, err := userIdentity(os.Getenv("XDG_RUNTIME_DIR"))
+	identity, err := userIdentity(userRuntimeDirEnv())
 	if err != nil || identity != s.runtimeIdentity {
 		return "", privateError("preimage", err)
 	}
-	socket, err := os.Lstat(filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "bus"))
+	socket, err := os.Lstat(filepath.Join(userRuntimeDirEnv(), "bus"))
 	if err != nil || privateStamp(socket) != s.busStamp {
 		return "", privateError("preimage", err)
 	}
@@ -166,13 +170,14 @@ func (s *userNativeSlice) read() error {
 	if st.Dev != s.group.Dev || st.Ino != s.group.Ino {
 		return privateError("preimage", nil)
 	}
+	want := DefaultUserUnitLimits().leaf()
 	for i, name := range []string{"memory.max", "memory.swap.max", "cpu.max", "pids.max"} {
 		path := filepath.Join(s.group.Path, name)
 		if err := privateCgroupPhysical(path, false); err != nil {
 			return err
 		}
 		data, err := os.ReadFile(path)
-		if err != nil || strings.TrimSpace(string(data)) != []string{"3221225472", "0", "100000 100000", "64"}[i] {
+		if err != nil || strings.TrimSpace(string(data)) != want[i] {
 			return privateError("unavailable", err)
 		}
 	}

@@ -12,12 +12,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/catalog"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/filemerge"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodedefault"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	opencoderuntime "github.com/gentleman-programming/gentle-ai/v4/internal/opencode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/catalog"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodedefault"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	opencoderuntime "github.com/gentleman-programming/gentle-ai/v5/internal/opencode"
 )
 
 func TestCodexODDRoutingInjectionPreservesUserTextAndResync(t *testing.T) {
@@ -37,6 +37,7 @@ func TestCodexODDRoutingInjectionPreservesUserTextAndResync(t *testing.T) {
 		CodexPhaseModelAssignments:  map[string]string{"odd-worker": "gpt-custom-worker"},
 		CodexModelAssignments:       map[string]model.CodexEffort{"odd-worker": model.CodexEffortXHigh},
 		CodexCarrilModelAssignments: map[string]string{"sdd-cheap": "gpt-custom-cheap", "sdd-strong": "gpt-custom-strong"},
+		ClaudePhaseAssignments:      map[string]model.ClaudePhaseAssignment{"odd-worker": {Model: model.ClaudeModelOpus}},
 	}
 	first, err := InjectRoutingWithOptions(home, model.AgentCodex, options)
 	if err != nil || !first.Changed {
@@ -50,6 +51,9 @@ func TestCodexODDRoutingInjectionPreservesUserTextAndResync(t *testing.T) {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("installed guidance missing %q", want)
 		}
+	}
+	if strings.Contains(string(body), "Claude ODD worker assignments") {
+		t.Error("Codex routing gained the Claude table")
 	}
 	second, err := InjectRoutingWithOptions(home, model.AgentCodex, options)
 	if err != nil || second.Changed {
@@ -69,6 +73,29 @@ func TestCodexODDRoutingInjectionPreservesUserTextAndResync(t *testing.T) {
 	}
 }
 
+func TestClaudeODDRoutingRendersRoleModelTable(t *testing.T) {
+	home := t.TempDir()
+	options := RoutingOptions{CodexPhaseModelAssignments: map[string]string{"odd-worker": "codex-only"}}
+	if _, err := InjectRoutingWithOptions(home, model.AgentClaudeCode, options); err != nil {
+		t.Fatal(err)
+	}
+	body := readFile(t, filepath.Join(home, ".claude", "CLAUDE.md"))
+	for _, want := range []string{
+		"### Claude ODD worker assignments", "native Agent `model` and `effort`", "ODD, not RDD",
+		"Omit `effort` for `default`", "when Agent lacks it", "Claude Code 2.1.292+",
+		"General delegation fills only unassigned roles.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("Claude routing missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"reasoning_effort", "Codex ODD worker assignments", "an unassigned `odd-verify`"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("Claude routing unexpectedly contains %q", unwanted)
+		}
+	}
+}
+
 func TestRemoteAuthorizationSectionPreservesUserText(t *testing.T) {
 	const personal = "Personal instructions: do not deploy.\n"
 	first := InjectRemoteAuthorization(personal)
@@ -78,6 +105,44 @@ func TestRemoteAuthorizationSectionPreservesUserText(t *testing.T) {
 	routing, err := RenderRouting(model.AgentClaudeCode)
 	if err != nil || strings.Contains(routing, "remote-authorization") {
 		t.Fatal("routing-only renderer gained the remote boundary")
+	}
+}
+
+// A release before the boundary moved into the routing carrier wrote this
+// section at the top level of the same file. Syncing over such a file must
+// leave one copy of the boundary, not the legacy copy plus the nested one
+// (issue #6479).
+func TestRoutingSyncDropsLegacyTopLevelRemoteAuthorizationSection(t *testing.T) {
+	const legacy = "LEGACY TOP LEVEL COPY"
+	for _, agent := range []model.AgentID{model.AgentClaudeCode, model.AgentCodex} {
+		t.Run(string(agent), func(t *testing.T) {
+			home := t.TempDir()
+			paths, err := RoutingPaths(home, agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(paths[0]), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const personal = "# Personal instructions\nNever deploy.\n"
+			seed := personal + "\n<!-- gentle-ai:remote-authorization -->\n" + legacy + "\n<!-- /gentle-ai:remote-authorization -->\n"
+			if err := os.WriteFile(paths[0], []byte(seed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InjectRoutingWithOptions(home, agent, RoutingOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			body := readFile(t, paths[0])
+			if count := strings.Count(body, "<!-- gentle-ai:remote-authorization -->"); count != 1 {
+				t.Fatalf("boundary appears %d times after sync, want 1", count)
+			}
+			if strings.Contains(body, legacy) {
+				t.Fatal("legacy top-level boundary survived the sync")
+			}
+			if !strings.HasPrefix(body, personal) {
+				t.Fatal("personal text lost while dropping the legacy boundary")
+			}
+		})
 	}
 }
 

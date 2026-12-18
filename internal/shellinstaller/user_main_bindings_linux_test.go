@@ -57,10 +57,20 @@ func TestUserMainDeclaredStockBindings(t *testing.T) {
 		}
 		original[name] = data
 	}
-	if installer := sha256.Sum256(original[names[1]]); hex.EncodeToString(installer[:]) != userInstallerSHA {
+	// The frozen fixture tarball is a listed reviewed release: its supplier
+	// files must match the list entry for the fixture's own version.
+	list, _, listErr := userEmbeddedReviewedList()
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	installerSHA, resolverSHA, pinsErr := userStableSupplierPins(list, pin.Version)
+	if pinsErr != nil {
+		t.Fatal(pinsErr)
+	}
+	if installer := sha256.Sum256(original[names[1]]); hex.EncodeToString(installer[:]) != installerSHA {
 		t.Fatal("stock installer pin differs")
 	}
-	if resolver := sha256.Sum256(original[names[2]]); hex.EncodeToString(resolver[:]) != privateNativeResolverSHA {
+	if resolver := sha256.Sum256(original[names[2]]); hex.EncodeToString(resolver[:]) != resolverSHA {
 		t.Fatal("stock resolver pin differs")
 	}
 	for _, field := range []string{"unchanged", "dependencies", "exports", "pi", "engines", "scripts", "unknown", names[1], names[2]} {

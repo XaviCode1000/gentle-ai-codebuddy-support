@@ -3,15 +3,16 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/cli"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/shellinstaller"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/tui/screens"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/cli"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/shellinstaller"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/tui/screens"
 )
 
 var shellInstallStepLabels = []string{
@@ -35,11 +36,28 @@ type shellInstallRun struct {
 	spinner           int
 	bloom             int
 	fallbackAvailable bool
+	// cancel stops the worker; it is called only before publication. The
+	// state is written solely from Update: progress arrives as messages in the
+	// worker's order, so no lock is needed.
+	cancel        context.CancelFunc
+	confirmCancel bool
+	cancelled     bool
+	publishing    bool
+	notice        string
+	recheck       chan struct{}
+	wasActive     bool
+	reopening     bool
 }
+
+const shellPublicationNotice = "Publication has started and cannot be cancelled: interrupting it could leave a partial installation. Wait for it to finish."
 
 type shellInstallTick struct{}
 
+type shellReopenResult struct{ err error }
+
 type shellInstallEvent struct {
+	recheck  chan struct{}
+	active   bool
 	progress shellinstaller.UserInstallProgress
 	done     bool
 	err      error
@@ -140,7 +158,10 @@ func (m Model) launchShellInstall(request shellinstaller.UserInstallRequest, fal
 	}
 	steps[0].State = "running"
 	events := make(chan shellInstallEvent, 32)
-	m.shellInstallRun = &shellInstallRun{steps: steps}
+	ctx, cancel := context.WithCancel(context.Background())
+	// Retrying the same Main request is still part of this update.
+	wasActive := fallback && m.shellInstallRun != nil && m.shellInstallRun.wasActive
+	m.shellInstallRun = &shellInstallRun{steps: steps, cancel: cancel, wasActive: wasActive}
 	m.shellInstallEvents = events
 	m.shellPlan, m.shellPlanRequest = nil, shellinstaller.UserInstallRequest{}
 	runner := m.shellInstallRunner
@@ -152,11 +173,34 @@ func (m Model) launchShellInstall(request shellinstaller.UserInstallRequest, fal
 	go func() {
 		// The inspected request is immutable here; the runner revalidates its
 		// token and physical selection before any effect.
-		err := runner(context.Background(), request, func(progress shellinstaller.UserInstallProgress) {
+		// Its context is cancelled only by a confirmed cancel the TUI accepted
+		// before it saw the publish step.
+		defer cancel()
+		defer close(events)
+		if request.Destination != "" && request.Destination == os.Getenv("GENTLE_AI_RECONFIGURE_TARGET") {
+			for {
+				active, err := shellinstaller.UserUpdatePreflight(request.Destination)
+				if ctx.Err() != nil {
+					events <- shellInstallEvent{done: true, err: ctx.Err()}
+					return
+				}
+				if err == nil {
+					break
+				}
+				recheck := make(chan struct{})
+				events <- shellInstallEvent{recheck: recheck, active: active, err: err}
+				select {
+				case <-recheck:
+				case <-ctx.Done():
+					events <- shellInstallEvent{done: true, err: ctx.Err()}
+					return
+				}
+			}
+		}
+		err := runner(ctx, request, func(progress shellinstaller.UserInstallProgress) {
 			events <- shellInstallEvent{progress: progress}
 		})
 		events <- shellInstallEvent{done: true, err: err}
-		close(events)
 	}()
 	return m, waitShellInstallEvent(events)
 }
@@ -167,21 +211,37 @@ type shellUpdateState struct {
 	info     shellinstaller.UserShellUpdate
 	err      error
 	checking bool
-	cursor   int
+	// checkFailed marks a failed update check: the screen offers Retry.
+	checkFailed bool
+	cursor      int
+	// generation identifies the check this screen waits for.
+	generation int
 }
 
+// shellUpdateResult carries the generation of the check that produced it;
+// a result from an abandoned check is ignored.
 type shellUpdateResult struct {
-	info shellinstaller.UserShellUpdate
-	err  error
+	generation int
+	info       shellinstaller.UserShellUpdate
+	err        error
 }
 
-func shellUpdateCommand(install shellinstaller.UserShellInstall) tea.Cmd {
+func shellUpdateCommand(install shellinstaller.UserShellInstall, generation int) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		info, err := shellinstaller.CheckUserShellUpdate(ctx, install)
-		return shellUpdateResult{info: info, err: err}
+		return shellUpdateResult{generation: generation, info: info, err: err}
 	}
+}
+
+// startShellUpdateCheck issues a new check generation for the update screen.
+func (m Model) startShellUpdateCheck(update *shellUpdateState) (tea.Model, tea.Cmd) {
+	m.shellUpdateGeneration++
+	update.generation = m.shellUpdateGeneration
+	update.checking, update.checkFailed, update.err, update.cursor = true, false, nil, 0
+	m.shellUpdate = update
+	return m, shellUpdateCommand(update.install, update.generation)
 }
 
 type shellUninstallResult struct {
@@ -203,6 +263,33 @@ type shellManageState struct {
 	backup       string
 	uninstallErr error
 	fromConfig   bool
+	backups      *shellBackupsState
+}
+
+// shellBackupsState holds the Manage → Replaced backups sub-flow state. It is
+// populated by the shellBackupsLoaded/shellBackupsPruned messages and by the
+// list/confirmation key handling in updateShellBackups.
+type shellBackupsState struct {
+	loading bool
+	list    []shellinstaller.UserReplacedBackup
+	cursor  int
+	confirm bool
+	working bool
+	done    bool
+	err     error
+}
+
+// shellBackupsLoaded delivers the discovery result: the sorted candidates and
+// any discovery error.
+type shellBackupsLoaded struct {
+	list []shellinstaller.UserReplacedBackup
+	err  error
+}
+
+// shellBackupsPruned delivers the batch-prune result. A non-nil err is a
+// preservation error that must be shown, never retracted.
+type shellBackupsPruned struct {
+	err error
 }
 
 func (m Model) beginShellUpdate(config shellExperienceConfig) (tea.Model, tea.Cmd) {
@@ -213,9 +300,8 @@ func (m Model) beginShellUpdate(config shellExperienceConfig) (tea.Model, tea.Cm
 	}
 	install := config.existing[0]
 	info := shellinstaller.UserShellUpdate{Channel: install.Channel}
-	m.shellUpdate = &shellUpdateState{install: install, config: config, info: info, checking: true}
 	m.shellExperience = nil
-	return m, shellUpdateCommand(install)
+	return m.startShellUpdateCheck(&shellUpdateState{install: install, config: config, info: info})
 }
 
 func (m Model) restoreUpdateConfig(update *shellUpdateState) Model {
@@ -311,20 +397,55 @@ func shellChannelOnlyDelta(current, selected shellinstaller.UserExperience) bool
 	return current == selected
 }
 
+// shellChannelRestore is the installed preference set a channel-only plan
+// replaced; it is written back when the plan is cancelled or its run fails.
+type shellChannelRestore struct {
+	install  shellinstaller.UserShellInstall
+	previous shellinstaller.UserExperience
+}
+
+// restoreShellChannel writes back the preference a cancelled or failed
+// channel-only plan replaced. Best effort: the next update check reports any
+// remaining channel delta.
+func (m Model) restoreShellChannel() Model {
+	if restore := m.shellChannelRestore; restore != nil {
+		_ = shellinstaller.ApplyUserExperiencePreferences(restore.install, restore.previous)
+	}
+	m.shellChannelRestore = nil
+	return m
+}
+
+// clearShellRunEnvironment drops the process-wide fallback and reconfigure
+// flags so a later run in the same TUI session never inherits them.
+func clearShellRunEnvironment() {
+	_ = os.Unsetenv("GENTLE_AI_MAIN_FALLBACK")
+	_ = os.Unsetenv("GENTLE_AI_RECONFIGURE_TARGET")
+}
+
 // beginChannelOverlayUpdate routes a channel-only change to the in-place
 // overlay: it persists the channel preference first (the overlay never
 // touches configuration), then prepares the shared update flow. The request's
 // experience carries the target channel, which the inspection derives and the
-// Windows worker recognizes as the channel-only reconfigure.
+// Windows worker recognizes as the channel-only reconfigure. The replaced
+// preference is kept so cancelling the plan or a failed run restores it.
 func (m Model) beginChannelOverlayUpdate(update *shellUpdateState) (tea.Model, error) {
-	if err := shellinstaller.ApplyUserExperiencePreferences(update.install, update.config.profile); err != nil {
-		return m, err
-	}
-	profile, err := shellinstaller.LoadUserShellExperience(update.install)
+	previous, err := shellinstaller.LoadUserShellExperience(update.install)
 	if err != nil {
 		return m, err
 	}
-	return m.beginShellUpdateInstall(update.install, profile, nil)
+	if err := shellinstaller.ApplyUserExperiencePreferences(update.install, update.config.profile); err != nil {
+		return m, err
+	}
+	m.shellChannelRestore = &shellChannelRestore{install: update.install, previous: previous}
+	profile, err := shellinstaller.LoadUserShellExperience(update.install)
+	if err != nil {
+		return m.restoreShellChannel(), err
+	}
+	next, err := m.beginShellUpdateInstall(update.install, profile, nil)
+	if err != nil {
+		return next.(Model).restoreShellChannel(), err
+	}
+	return next, nil
 }
 
 func (m Model) updateShellUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -333,9 +454,15 @@ func (m Model) updateShellUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if result, ok := msg.(shellUpdateResult); ok {
+		if !update.checking || result.generation != update.generation {
+			return m, nil // A result from an abandoned check.
+		}
 		update.checking, update.err = false, result.err
+		update.checkFailed = result.err != nil
 		if result.err == nil {
 			update.info = result.info
+		} else {
+			update.info.Available = false
 		}
 		return m, nil
 	}
@@ -350,7 +477,7 @@ func (m Model) updateShellUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	actions := 1
-	if update.info.Available {
+	if update.info.Available || update.checkFailed {
 		actions = 2
 	}
 	switch key.String() {
@@ -361,6 +488,9 @@ func (m Model) updateShellUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "esc", "ctrl+c":
 		return m.restoreUpdateConfig(update), nil
 	case "enter":
+		if update.checkFailed && update.cursor == 0 {
+			return m.startShellUpdateCheck(update)
+		}
 		if update.info.Available && update.cursor == 0 {
 			// A channel-only delta routes Update-now to the in-place overlay;
 			// every other change keeps the full component reconfigure.
@@ -368,7 +498,7 @@ func (m Model) updateShellUpdate(msg tea.Msg) (tea.Model, tea.Cmd) {
 				next, err := m.beginChannelOverlayUpdate(update)
 				if err != nil {
 					update.err = err
-					return m, nil
+					return next, nil
 				}
 				return next, nil
 			}
@@ -508,6 +638,10 @@ func manageActions(manage *shellManageState) []string {
 	if manage.install.Mode == "separate" || manage.install.Mode == "agent" {
 		actions = append(actions, "Uninstall this installation")
 	}
+	// Only a Separate install retires trees as <target>.replaced-<UTC>.
+	if manage.install.Mode == "separate" {
+		actions = append(actions, "Replaced backups")
+	}
 	return actions
 }
 
@@ -526,6 +660,9 @@ func (m Model) updateShellManage(msg tea.Msg) (tea.Model, tea.Cmd) {
 	manage := m.shellManage
 	if manage == nil {
 		return m, nil
+	}
+	if manage.backups != nil {
+		return m.updateShellBackups(msg)
 	}
 	if result, ok := msg.(shellUninstallResult); ok {
 		manage.working = false
@@ -631,9 +768,112 @@ func (m Model) updateShellManage(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return planned, nil
 		case "Uninstall this installation":
 			manage.confirm, manage.cursor = true, 0
+		case "Replaced backups":
+			manage.backups = &shellBackupsState{loading: true}
+			return m, shellBackupsList(manage.install)
 		default:
 			m.shellExperience, m.shellManage = &manage.config, nil
 			return m, nil
+		}
+	}
+	return m, nil
+}
+
+// shellBackupsList discovers the replaced-backup candidates off the UI thread.
+func shellBackupsList(install shellinstaller.UserShellInstall) tea.Cmd {
+	return func() tea.Msg {
+		list, err := shellinstaller.UserReplacedBackups(install)
+		return shellBackupsLoaded{list: list, err: err}
+	}
+}
+
+// shellBackupsView maps the sub-flow state onto its render state. A
+// discovery error is a load error unless a cleanup result is being shown.
+func shellBackupsView(manage *shellManageState) screens.ShellBackupsView {
+	backups := manage.backups
+	view := screens.ShellBackupsView{
+		Target: manage.install.Target, Mode: manage.install.Mode, Backups: backups.list,
+		Loading: backups.loading, Confirm: backups.confirm, Working: backups.working, Done: backups.done,
+	}
+	if backups.err != nil {
+		if backups.done {
+			view.Err = backups.err.Error()
+		} else {
+			view.LoadErr = backups.err.Error()
+		}
+	}
+	return view
+}
+
+// updateShellBackups drives Manage → Replaced backups. Cleanup always passes
+// through the confirmation, keys are ignored while it runs, and Esc from the
+// list returns to the Manage summary rather than leaving Manage.
+func (m Model) updateShellBackups(msg tea.Msg) (tea.Model, tea.Cmd) {
+	manage := m.shellManage
+	backups := manage.backups
+	switch msg := msg.(type) {
+	case shellBackupsLoaded:
+		backups.loading, backups.confirm, backups.list = false, false, msg.list
+		if msg.err != nil {
+			// A failed discovery is shown as an error, never as an empty list;
+			// it keeps any cleanup error that preceded the re-list.
+			backups.list, backups.done, backups.err = nil, false, errors.Join(backups.err, msg.err)
+		}
+		backups.cursor = 0
+		return m, nil
+	case shellBackupsPruned:
+		// Re-list after every cleanup: even a partial one changes the set. Keys
+		// stay suppressed until it lands, so a stale list is never confirmed.
+		backups.working, backups.confirm, backups.loading = false, false, true
+		backups.done, backups.err, backups.cursor = true, msg.err, 0
+		return m, shellBackupsList(manage.install)
+	case tea.KeyMsg:
+		if backups.working {
+			return m, nil
+		}
+		key := msg.String()
+		switch {
+		case backups.loading:
+			if !backups.done && (key == "esc" || key == "ctrl+c") {
+				manage.backups = nil
+			}
+			return m, nil
+		case backups.done:
+			if key == "enter" || key == "esc" || key == "ctrl+c" {
+				backups.done, backups.err, backups.cursor = false, nil, 0
+			}
+			return m, nil
+		}
+		actions := screens.ShellBackupsActions(shellBackupsView(manage))
+		last := len(actions) - 1
+		switch key {
+		case "j", "down":
+			backups.cursor = min(last, backups.cursor+1)
+		case "k", "up":
+			backups.cursor = max(0, backups.cursor-1)
+		case "esc", "ctrl+c":
+			if backups.confirm {
+				backups.confirm, backups.cursor = false, 0
+				return m, nil
+			}
+			manage.backups = nil
+		case "enter":
+			action := actions[min(max(0, backups.cursor), last)]
+			switch {
+			case action == "Clean older backups" && backups.confirm:
+				backups.confirm, backups.working = false, true
+				install := manage.install
+				return m, func() tea.Msg {
+					return shellBackupsPruned{err: shellinstaller.UserPruneReplacedBackups(install)}
+				}
+			case action == "Clean older backups":
+				// Open on Back: one extra Enter must never delete.
+				backups.confirm, backups.cursor = true, 1
+			case backups.confirm:
+				backups.confirm, backups.cursor = false, 0
+			default:
+				manage.backups = nil
+			}
 		}
 	}
 	return m, nil
@@ -716,11 +956,25 @@ func (m Model) updateShellInstallRun(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if run == nil {
 			return m, nil
 		}
+		if event.recheck != nil && !run.cancelled {
+			run.recheck, run.notice = event.recheck, event.err.Error()
+			run.wasActive = run.wasActive || event.active
+			run.confirmCancel = false
+			return m, nil
+		}
 		if event.done {
 			run.done, run.err = true, event.err
-			if event.err != nil {
+			run.confirmCancel, run.notice = false, ""
+			if event.err != nil && run.cancelled {
+				if run.publishing {
+					// The cancel raced the publish step: not a clean cancellation.
+					run.err = fmt.Errorf("the run was stopped, but publication had already started; inspect the installation before retrying: %w", event.err)
+				} else {
+					run.err = fmt.Errorf("installation cancelled before publication: %w", event.err)
+				}
+			} else if event.err != nil {
 				request := m.shellInstallSelection.Request
-				if request.Experience != nil && request.Experience.SDKSource == "main-preview" && strings.Contains(event.err.Error(), "Main SDK") && os.Getenv("GENTLE_AI_MAIN_FALLBACK") != "1" {
+				if request.Experience != nil && request.Experience.SDKSource == "main-preview" && shellMainSDKFailure(event.err) && os.Getenv("GENTLE_AI_MAIN_FALLBACK") != "1" {
 					run.fallbackAvailable = true
 				}
 			}
@@ -738,6 +992,13 @@ func (m Model) updateShellInstallRun(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		progress := event.progress
+		if progress.Index >= len(run.steps) {
+			// Publication started: any open question is withdrawn.
+			run.publishing = true
+			if run.confirmCancel {
+				run.confirmCancel, run.notice = false, shellPublicationNotice
+			}
+		}
 		if progress.Index >= 1 && progress.Index <= len(run.steps) {
 			step := &run.steps[progress.Index-1]
 			switch progress.State {
@@ -759,41 +1020,134 @@ func (m Model) updateShellInstallRun(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitShellInstallEvent(m.shellInstallEvents)
 	}
-	key, ok := msg.(tea.KeyMsg)
-	if !ok {
-		return m, nil
-	}
 	run := m.shellInstallRun
-	if run == nil || !run.done {
-		// The worker owns the operation; no key can claim completion or cancel
-		// a possibly uncertain publication.
+	if run == nil {
 		return m, nil
 	}
-	if key.Type != tea.KeyEnter {
+	if result, ok := msg.(shellReopenResult); ok && run.reopening {
+		run.reopening = false
+		run.notice = "Started Gentle Shell in a new console."
+		if result.err != nil {
+			run.notice = "Update succeeded but could not reopen Gentle Shell: " + result.err.Error()
+		}
+		return m, nil
+	}
+	key, ok := msg.(tea.KeyMsg)
+	if !ok || run.reopening {
+		return m, nil
+	}
+	if run.recheck != nil {
+		switch key.Type {
+		case tea.KeyEnter:
+			close(run.recheck)
+		case tea.KeyEsc, tea.KeyCtrlC:
+			run.cancelled = true
+			run.cancel()
+		default:
+			return m, nil
+		}
+		run.recheck, run.notice = nil, ""
+		return m, waitShellInstallEvent(m.shellInstallEvents)
+	}
+	if !run.done {
+		// The worker owns the operation; no key can claim completion, and a
+		// cancel is accepted only before publication.
+		run.handleRunningKey(key)
 		return m, nil
 	}
 	if run.err != nil {
-		if run.fallbackAvailable {
-			switch key.Type {
-			case tea.KeyEnter:
-				request := m.shellInstallSelection.Request
-				return m.requestShellInstall(request, true)
-			case tea.KeyEsc, tea.KeyCtrlC:
-				_ = os.Unsetenv("GENTLE_AI_MAIN_FALLBACK")
-				m.shellInstallRun, m.shellInstallEvents = nil, nil
-				m.shellInstallSelection = cli.ShellInstallSelection{}
-				m.setScreen(ScreenWelcome)
-				return m, nil
+		switch key.Type {
+		case tea.KeyEnter:
+			if run.fallbackAvailable {
+				// Accepting keeps the reconfigure target and the replaced
+				// channel preference: the fallback retries the same request.
+				return m.requestShellInstall(m.shellInstallSelection.Request, true)
 			}
+		case tea.KeyEsc, tea.KeyCtrlC:
+			// Esc/Ctrl+C decline the fallback or leave the failure screen.
+		default:
 			return m, nil
 		}
+		clearShellRunEnvironment()
+		m = m.restoreShellChannel()
 		m.shellInstallRun, m.shellInstallEvents = nil, nil
 		m.shellInstallSelection = cli.ShellInstallSelection{}
 		m.setScreen(ScreenWelcome)
 		return m, nil
 	}
-	_ = os.Unsetenv("GENTLE_AI_MAIN_FALLBACK")
+	if run.wasActive && !run.cancelled && key.String() == "r" {
+		run.wasActive, run.reopening = false, true
+		run.notice = "Reopening Gentle Shell…"
+		clearShellRunEnvironment()
+		target := m.shellInstallSelection.Request.Destination
+		return m, func() tea.Msg { return shellReopenResult{shellinstaller.ReopenUserShell(target)} }
+	}
+	if key.Type != tea.KeyEnter {
+		return m, nil
+	}
+	clearShellRunEnvironment()
+	m.shellChannelRestore = nil // The confirmed channel is now installed.
 	return m, tea.Quit
+}
+
+// handleRunningKey asks before cancelling and refuses once publication has
+// started: an interrupted publication could leave a partial installation.
+func (run *shellInstallRun) handleRunningKey(key tea.KeyMsg) {
+	if run.cancelled {
+		return
+	}
+	if run.confirmCancel {
+		switch key.String() {
+		case "enter", "y", "ctrl+c":
+			run.confirmCancel = false
+			run.cancelled = true
+			run.cancel()
+		case "esc", "n":
+			run.confirmCancel = false
+		}
+		return
+	}
+	if key.Type != tea.KeyEsc && key.Type != tea.KeyCtrlC {
+		return
+	}
+	if run.publishing {
+		run.notice = shellPublicationNotice
+		return
+	}
+	run.confirmCancel, run.notice = true, ""
+}
+
+// runNotice is the extra line the running screen shows, if any.
+func (run *shellInstallRun) runNotice() string {
+	if run.confirmCancel {
+		return "Cancel the installation? Nothing has been published yet.  Enter/y: cancel  •  Esc/n: keep running"
+	}
+	return run.notice
+}
+
+// shellInstallScreenView keeps the update actions visible above the shared
+// completion screen, including while the rose is opening.
+func (m Model) shellInstallScreenView() string {
+	run := m.shellInstallRun
+	if run != nil && run.recheck != nil {
+		return screens.RenderShellUpdateBusy(run.notice, m.Width, m.Height)
+	}
+	if run != nil && run.done && run.err == nil && !run.cancelled && (run.wasActive || run.notice != "") {
+		notice := run.notice
+		if run.wasActive {
+			notice = "r: reopen updated Gentle Shell  •  Enter: finish"
+		}
+		m.Height-- // Reserve a line on this copy of the model.
+		return screens.RenderShellUpdateNotice(notice, m.Width) + "\n" + m.shellInstallView()
+	}
+	if run == nil || run.done || len(m.shellDetected) > 0 || m.shellUpdate != nil || m.shellManage != nil {
+		return m.shellInstallView()
+	}
+	steps := make([]screens.ShellInstallStep, len(run.steps))
+	for index, step := range run.steps {
+		steps[index] = screens.ShellInstallStep{Label: step.Label, State: step.State, Details: step.Details}
+	}
+	return screens.RenderShellInstallRunning(steps, run.spinner, run.runNotice(), m.Width, m.Height)
 }
 
 // WithShellInstaller opts into selection within this existing TUI program.
@@ -832,10 +1186,14 @@ func (m Model) updateShellInstall(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			return m.beginShellInstall()
 		case tea.KeyEsc:
+			// Continuing from configuration sets the target again.
+			_ = os.Unsetenv("GENTLE_AI_RECONFIGURE_TARGET")
+			m = m.restoreShellChannel()
 			m.shellExperience, m.shellPlanConfig = m.shellPlanConfig, nil
 			m.shellPlan, m.shellPlanRequest = nil, shellinstaller.UserInstallRequest{}
 			return m, nil
 		case tea.KeyCtrlC:
+			m = m.restoreShellChannel()
 			m.shellPlan, m.shellPlanConfig, m.shellExperience = nil, nil, nil
 			m.shellPlanRequest, m.shellInstallModel = shellinstaller.UserInstallRequest{}, nil
 			_ = os.Unsetenv("GENTLE_AI_RECONFIGURE_TARGET")
@@ -921,4 +1279,11 @@ func (m Model) finishShellInstallSelection(selection cli.ShellInstallSelection, 
 	// This child performs synchronous selection only. Its sole command is
 	// Quit, handled above; never run an installer from inside the parent TUI.
 	return m, nil
+}
+
+// shellMainSDKFailure reports a Main SDK composition failure. In-process the
+// error is typed; from a child worker only its output text survives, which
+// names the failed step ("Main SDK ..."), as before the typed error existed.
+func shellMainSDKFailure(err error) bool {
+	return errors.Is(err, shellinstaller.ErrMainSDKInstall) || strings.Contains(err.Error(), "Main SDK")
 }

@@ -16,8 +16,14 @@ name: Windows Full Suite
 # so it gates again.
 #
 # Everything below is otherwise identical to the ci.yml job it replaces.
+#
+# Pull requests run it too (non-required), so Windows-only failures show up
+# before merge instead of turning main red after it (#6022).
 
 on:
+  pull_request:
+    branches:
+      - main
   push:
     branches:
       - main
@@ -30,10 +36,16 @@ on:
 permissions:
   contents: read
 
+# Same shape as ci.yml: a newer push to a PR cancels its stale run, while push
+# and schedule runs are keyed by run_id so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Coverage is identical to running the suite in one job -- every package runs
-  # on every push and schedule -- but wall-clock is set by the slowest shard
-  # rather than the sum.
+  # on every pull request, push and schedule -- but wall-clock is set by the
+  # slowest shard rather than the sum.
   #
   # Sharding, not test selection: the shards are content-independent, so a
   # change is never the reason a package does or does not run. Selecting tests
@@ -65,6 +77,9 @@ jobs:
   # (TestNegotiated* alone is 131 tests), so it is split into cli-n and cli-o,
   # measured locally at 112s and 117s against 230s for the combined selector.
   #
+  # By 2026-12-08 cli-a-m was the slowest shard at ~24 min on Windows, so it is
+  # split by test count into cli-a-c (276 tests) and cli-d-m (262 tests).
+  #
   # Intra-package t.Parallel() would be the deeper fix, but internal/cli has 89
   # os.Setenv/t.Setenv sites and t.Setenv panics in a parallel test, so that is
   # a refactor of shared global state and not a CI change.
@@ -81,9 +96,12 @@ jobs:
         # is claimed by exactly one shard, so a shard cannot leave tests unrun
         # and silently report the lane green.
         shard:
-          - name: cli-a-m
+          - name: cli-a-c
             packages: ./internal/cli
-            run: ^Test[A-M]
+            run: ^Test[A-C]
+          - name: cli-d-m
+            packages: ./internal/cli
+            run: ^Test[D-M]
           - name: cli-n
             packages: ./internal/cli
             run: ^TestN

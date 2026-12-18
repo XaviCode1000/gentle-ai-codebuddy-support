@@ -4,6 +4,7 @@ package shellinstaller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -97,7 +98,7 @@ func userWindowsReuseComponents(ctx context.Context, stage, backup string, insta
 		}
 	}
 	if scope.reused[UserComponentCodeGraph] && req.Experience != nil && req.Experience.CodeGraph == "on" {
-		if err := userWindowsReuseTree(ctx, filepath.Join(backup, "runtime", "codegraph"), filepath.Join(stage, "runtime", "codegraph")); err != nil {
+		if err := userWindowsReuseCodeGraphTree(ctx, filepath.Join(backup, "runtime", "codegraph"), filepath.Join(stage, "runtime", "codegraph")); err != nil {
 			return fmt.Errorf("CodeGraph reuse: %w", err)
 		}
 	}
@@ -106,6 +107,12 @@ func userWindowsReuseComponents(ctx context.Context, stage, backup string, insta
 			if err := userWindowsReuseTree(ctx, filepath.Join(backup, name), filepath.Join(stage, name)); err != nil {
 				return fmt.Errorf("SDK %s reuse: %w", name, err)
 			}
+		}
+		// The provisioning binding is written once by the SDK install and
+		// re-read by every provision verify; a reused SDK keeps its binding
+		// (#6236).
+		if err := userWindowsCopyFile(filepath.Join(backup, "config", "gentle-shell.json"), filepath.Join(stage, "config", "gentle-shell.json")); err != nil {
+			return fmt.Errorf("SDK provisioning binding reuse: %w", err)
 		}
 		if installed.MainArchiveSHA != "" {
 			if _, statErr := os.Lstat(filepath.Join(backup, "stock-gentle-pi")); statErr == nil {
@@ -123,6 +130,32 @@ func userWindowsReuseComponents(ctx context.Context, stage, backup string, insta
 			}
 		}
 	}
+	return userWindowsReuseRetainedArchives(backup, stage, scope, goReuse)
+}
+
+// userWindowsReuseRetainedArchives carries the retained archive of every
+// reused pinned artifact (#6236). Acquisition skips exactly these artifacts,
+// yet verification re-reads each one from runtime/archives to compare it with
+// the reused runtime or helper, so the retired copy is the only source. The
+// index rules mirror the acquisition loop: 0 Node, 1 Go, 2+ SDK helpers.
+func userWindowsReuseRetainedArchives(backup, stage string, scope userInstallScope, goReuse bool) error {
+	for index, artifact := range userWindowsArtifacts {
+		reused := (index == 0 && scope.reused[UserComponentNode]) || (index == 1 && goReuse) || (index >= 2 && scope.reused[UserComponentSDK])
+		if !reused {
+			continue
+		}
+		from := filepath.Join(backup, "runtime", "archives", artifact.Archive)
+		if index == 1 {
+			// A tree without the retained go.zip keeps its existing Go reuse
+			// outcome (#5959); only a present archive is carried.
+			if _, err := os.Lstat(from); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+		}
+		if err := userWindowsCopyFile(from, filepath.Join(stage, "runtime", "archives", artifact.Archive)); err != nil {
+			return fmt.Errorf("retained %s reuse: %w", artifact.Archive, err)
+		}
+	}
 	return nil
 }
 
@@ -131,4 +164,32 @@ func userWindowsCopyFile(from, to string) error {
 		return err
 	}
 	return userWindowsReuseFile(from, to)
+}
+
+// userWindowsReuseCodeGraphTree reuses the installed CodeGraph runtime into
+// the stage without its generated command: userWindowsCodeGraphCommand
+// regenerates bin\codegraph.cmd with an exclusive create, so a reused copy
+// would fail the update with "file exists".
+func userWindowsReuseCodeGraphTree(ctx context.Context, from, to string) error {
+	if err := userWindowsReuseTree(ctx, from, to); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(to, "bin"))
+}
+
+// userWindowsGoReusable reports whether a component update reuses the
+// recorded pinned Go runtime tree. That tree exists only when the installation
+// unpacked the pinned go.zip: an installation that reused a system Go records
+// only runtime/system-go.json beside an empty runtime/go, so reusing it would
+// drop the marker and leave no toolchain (#5959). Such an update re-runs
+// system Go detection, falling back to the pinned artifact.
+func userWindowsGoReusable(destination string, installed *userWindowsManifest, scope userInstallScope) bool {
+	pin, err := userWindowsGoPinSHA()
+	if err != nil || installed == nil || !scope.reused[UserComponentNode] || installed.GoSHA != pin {
+		return false
+	}
+	if _, err := os.Lstat(filepath.Join(destination, filepath.FromSlash(userWindowsSystemGoMarker))); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	return true
 }

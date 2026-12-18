@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/shellinstaller"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/shellinstaller"
 )
 
 // A component-scoped update binds the scope into the inspected confirmation,
@@ -31,6 +31,34 @@ func TestShellInstallArgumentsCarryUpdateScope(t *testing.T) {
 	parsed, err := shellinstaller.UserInstallFromEntry(args[1:])
 	if err != nil {
 		t.Fatalf("worker entry refused scoped arguments: %v", err)
+	}
+	want := wantParsedRequest(t, selection.Request, profile.SDKSource)
+	if !reflect.DeepEqual(parsed, want) {
+		t.Fatalf("worker entry changed the confirmed request: got %+v, want %+v", parsed, want)
+	}
+}
+
+// After a gentle-ai upgrade, update detection reports the supervisor next to
+// the other changed components; the worker must receive that exact scope.
+func TestShellInstallArgumentsCarrySupervisorScope(t *testing.T) {
+	profile := shellinstaller.UserExperience{Persona: "gentleman", BackgroundSubagents: "on"}
+	selection := ShellInstallSelection{
+		Request: shellinstaller.UserInstallRequest{
+			Destination:  t.TempDir() + "/target",
+			Mode:         "separate",
+			Scope:        shellinstaller.CanonicalUpdateScope([]string{shellinstaller.UserComponentSupervisor, shellinstaller.UserComponentSDK}),
+			Experience:   &profile,
+			Confirmation: "supervisor-scope-token",
+		},
+		Confirmed: true,
+	}
+	args := ShellInstallArguments(selection)
+	if len(args) == 0 {
+		t.Fatal("supervisor scope produced no worker arguments")
+	}
+	parsed, err := shellinstaller.UserInstallFromEntry(args[1:])
+	if err != nil {
+		t.Fatalf("worker entry refused the detection scope: %v", err)
 	}
 	want := wantParsedRequest(t, selection.Request, profile.SDKSource)
 	if !reflect.DeepEqual(parsed, want) {

@@ -18,41 +18,43 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/claude"
-	codexagent "github.com/gentleman-programming/gentle-ai/v4/internal/agents/codex"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/cursor"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents/kimi"
-	opencodeagent "github.com/gentleman-programming/gentle-ai/v4/internal/agents/opencode"
-	piagent "github.com/gentleman-programming/gentle-ai/v4/internal/agents/pi"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/assets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/backup"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/agentguidance"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/agenthooks"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/communitytool"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/engram"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/filemerge"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/gga"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/legacyassets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/mcp"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodeagents"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodedefault"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodeplugin"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencoderuntimeplugins"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/permissions"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/persona"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/reviewassets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/skills"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/telemetryruntime"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/theme"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/installcmd"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	opencodeactivation "github.com/gentleman-programming/gentle-ai/v4/internal/opencode"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/pipeline"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/planner"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/state"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/system"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/verify"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/claude"
+	codexagent "github.com/gentleman-programming/gentle-ai/v5/internal/agents/codex"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/cursor"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/kimi"
+	opencodeagent "github.com/gentleman-programming/gentle-ai/v5/internal/agents/opencode"
+	piagent "github.com/gentleman-programming/gentle-ai/v5/internal/agents/pi"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/assets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/backup"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/agentguidance"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/agenthooks"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/antigravityrules"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/communitytool"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/engram"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/geminimodules"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/gga"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/legacyassets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/mcp"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodeagents"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodedefault"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodeplugin"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencoderuntimeplugins"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/permissions"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/persona"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/reviewassets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/skills"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/telemetryruntime"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/theme"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/installcmd"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	opencodeactivation "github.com/gentleman-programming/gentle-ai/v5/internal/opencode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/pipeline"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/planner"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/state"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/system"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/verify"
 )
 
 type InstallResult struct {
@@ -86,9 +88,13 @@ var (
 	goEnv                        = defaultGoEnv
 	installCommunityTool         = communitytool.Install
 	installCommunityToolWithHome = communitytool.InstallWithHome
-	injectInstallPersona         = defaultInjectInstallPersona
-	injectSyncPersona            = defaultInjectSyncPersona
-	pathEnvEntries               = func(profile system.PlatformProfile) []string {
+	// installCommunityToolWithOptions carries the --force-community-tools
+	// opt-in down into the installer. The unforced seam above stays in place so
+	// every caller that never forces keeps its existing behaviour.
+	installCommunityToolWithOptions = communitytool.InstallWithOptions
+	injectInstallPersona            = defaultInjectInstallPersona
+	injectSyncPersona               = defaultInjectSyncPersona
+	pathEnvEntries                  = func(profile system.PlatformProfile) []string {
 		return splitPathForOS(os.Getenv("PATH"), profile.OS)
 	}
 	addUserPath          = system.AddToUserPath
@@ -224,7 +230,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("prepare OpenCode background activation: %w", err)
 	}
-	piBackground, err := resolvePiBackgroundCLI(flags.PiBackgroundSubagentsSet, flags.PiBackgroundSubagents, persistedState)
+	piBackground, err := resolvePiBackgroundCLI(homeDir, containsAgent(resolved.Agents, model.AgentPi), flags.PiBackgroundSubagentsSet, flags.PiBackgroundSubagents, persistedState)
 	if err != nil {
 		return InstallResult{}, err
 	}
@@ -278,6 +284,10 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 	if err != nil {
 		return result, err
 	}
+	// --force-community-tools is a CLI opt-in: it must reach the community-tool
+	// step through the runtime so the installer re-runs @latest instead of
+	// taking the reconcile short-circuit.
+	runtime.forceCommunityTools = flags.ForceCommunityTools
 	defer runtime.state.cleanupCompatibilityTransaction()
 	defer runtime.state.cleanupRollbackSnapshot()
 
@@ -308,6 +318,9 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 		return result, fmt.Errorf("execute install pipeline: %w", result.Execution.Err)
 	}
 	result.PiCodeGraph = runtime.state.piCodeGraph
+	if runtime.state.ggaInstallDeferred {
+		result.ManualActions = append(result.ManualActions, GGAHomebrewDeferredAction)
+	}
 	result.ManualActions = append(result.ManualActions, runtime.state.nativeReviewActions...)
 	result.ManualActions = append(result.ManualActions, runtime.state.retiredSDDActions...)
 	result.Verify = runPostApplyVerification(postApplyVerificationInput{
@@ -318,7 +331,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 		Resolved:     resolved,
 		State:        runtime.state,
 	})
-	result.Verify = withPostInstallNotes(result.Verify, resolved)
+	result.Verify = withPostInstallNotes(result.Verify, resolved, runtime.state.ggaInstallDeferred)
 	if backgroundActivation != nil {
 		// Notes describe the applied outcome, not the prepared prediction.
 		background.Activation = backgroundActivation.Report()
@@ -332,13 +345,12 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 	if backgroundActivation != nil {
 		result.Background.Activation = backgroundActivation.Report()
 	}
+	var verificationErr error
 	if !result.Verify.Ready {
-		verificationErr := fmt.Errorf("post-apply verification failed:\n%s", verify.RenderReport(result.Verify))
-		rollback := orchestrator.Rollback(result.Execution)
-		if rollback.Err != nil {
-			verificationErr = errors.Join(verificationErr, rollback.Err)
+		verificationErr = fmt.Errorf("post-apply verification failed:\n%s", verify.RenderReport(result.Verify))
+		if result.Verify.RollbackRequired {
+			return result, rollbackPostApplyError(orchestrator, result.Execution, verificationErr)
 		}
-		return result, verificationErr
 	}
 
 	// Persist the user's agent selection and model assignments so that future
@@ -361,6 +373,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 		ClaudeModelAssignments:      claudeLegacyAssignmentsForState(input.Selection.ClaudeModelAssignments, claudePhaseState),
 		ClaudePhaseAssignments:      claudePhaseState,
 		KiroModelAssignments:        kiroAliasesToStrings(input.Selection.KiroModelAssignments),
+		AntigravityModelAssignments: model.AntigravityModelTiersToStrings(input.Selection.AntigravityModelAssignments),
 		CodexModelAssignments:       codexEffortsToStrings(input.Selection.CodexModelAssignments),
 		CodexOrchestratorAssignment: codexOrchestratorToState(input.Selection.CodexOrchestratorAssignment),
 		CodexCarrilModelAssignments: input.Selection.CodexCarrilModelAssignments,
@@ -372,9 +385,7 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 	if background.Persist != "" {
 		newState.BackgroundIntent = background.Persist
 	}
-	if piBackground.Persist != "" {
-		newState.PiBackgroundIntent = piBackground.Persist
-	}
+	newState.RecordPiBackground(piBackground.Persist)
 	writer, err := deriveManagedAssetWriter()
 	if err != nil {
 		return result, rollbackPostApplyError(orchestrator, result.Execution, fmt.Errorf("derive managed asset writer identity: %w", err))
@@ -392,8 +403,10 @@ func RunPreparedInstall(prepared PreparedInstall, detection system.DetectionResu
 		return result, persistErr
 	}
 
-	TelemetryTrigger(homeDir)
-	return result, nil
+	if verificationErr == nil {
+		TelemetryTrigger(homeDir)
+	}
+	return result, verificationErr
 }
 
 func rollbackPostApplyError(orchestrator *pipeline.Orchestrator, execution pipeline.ExecutionResult, cause error) error {
@@ -431,15 +444,14 @@ func mergeFullInstallState(existing, fresh state.InstallState) state.InstallStat
 	merged.CommunityTools, merged.CommunityToolsConfigured = fresh.CommunityTools, fresh.CommunityToolsConfigured
 	merged.ClaudeModelAssignments, merged.ClaudePhaseAssignments = fresh.ClaudeModelAssignments, fresh.ClaudePhaseAssignments
 	merged.KiroModelAssignments, merged.CodexModelAssignments = fresh.KiroModelAssignments, fresh.CodexModelAssignments
+	merged.AntigravityModelAssignments = fresh.AntigravityModelAssignments
 	merged.CodexOrchestratorAssignment = fresh.CodexOrchestratorAssignment
 	merged.CodexCarrilModelAssignments, merged.CodexPhaseModelAssignments = fresh.CodexCarrilModelAssignments, fresh.CodexPhaseModelAssignments
 	merged.ModelAssignments, merged.Persona = fresh.ModelAssignments, fresh.Persona
 	if fresh.BackgroundIntent != "" {
 		merged.BackgroundIntent = fresh.BackgroundIntent
 	}
-	if fresh.PiBackgroundIntent != "" {
-		merged.PiBackgroundIntent = fresh.PiBackgroundIntent
-	}
+	merged.RecordPiBackground(fresh.PiBackgroundIntent)
 	return merged
 }
 
@@ -479,6 +491,9 @@ func mergeExplicitAgentInstallState(homeDir string, newState state.InstallState,
 	if newState.KiroModelAssignments != nil {
 		merged.KiroModelAssignments = newState.KiroModelAssignments
 	}
+	if newState.AntigravityModelAssignments != nil {
+		merged.AntigravityModelAssignments = newState.AntigravityModelAssignments
+	}
 	if newState.CodexOrchestratorAssignment != nil {
 		merged.CodexOrchestratorAssignment = newState.CodexOrchestratorAssignment
 	}
@@ -516,16 +531,14 @@ func mergeExplicitAgentInstallState(homeDir string, newState state.InstallState,
 	if newState.BackgroundIntent != "" {
 		merged.BackgroundIntent = newState.BackgroundIntent
 	}
-	if newState.PiBackgroundIntent != "" {
-		merged.PiBackgroundIntent = newState.PiBackgroundIntent
-	}
+	merged.RecordPiBackground(newState.PiBackgroundIntent)
 	return merged, nil
 }
 
-func withPostInstallNotes(report verify.Report, resolved planner.ResolvedPlan) verify.Report {
+func withPostInstallNotes(report verify.Report, resolved planner.ResolvedPlan, ggaInstallDeferred bool) verify.Report {
 	report = withReadyAgentRunNote(report, resolved)
 	report = withFailedVerificationNote(report, resolved)
-	if hasComponent(resolved.OrderedComponents, model.ComponentGGA) && report.Ready {
+	if hasComponent(resolved.OrderedComponents, model.ComponentGGA) && report.Ready && !ggaInstallDeferred {
 		report.FinalNote = report.FinalNote + "\n\nGGA is now installed globally. To enable project hooks, run in each repo:\n- gga init\n- gga install"
 	}
 	report = withGoInstallPathNote(report, resolved)
@@ -789,6 +802,11 @@ type installRuntime struct {
 	// user-global Claude module pilot. stagePlan hands it to both the backup
 	// planner and the routing step, so it must be set before the plan is built.
 	claudeOrchestratorModules bool
+
+	// forceCommunityTools is the --force-community-tools opt-in. stagePlan
+	// hands it to every community-tool step so the installer reinstalls the
+	// tool at @latest even when the installed CLI is current and reconciled.
+	forceCommunityTools bool
 }
 
 type runtimeState struct {
@@ -801,6 +819,7 @@ type runtimeState struct {
 	compatibilityTransaction compatibilityRefreshTransaction
 	ggaConfigCreationSkipped bool
 	ggaNotices               []string
+	ggaInstallDeferred       bool
 
 	// engramVersionResolved, engramVersion, and engramVersionErr cache the
 	// single `engram version` invocation performed by componentApplyStep.Run
@@ -823,6 +842,32 @@ func (s *runtimeState) recordGGAInjection(result gga.InjectionResult) {
 		s.ggaConfigCreationSkipped = result.ConfigCreationSkipped
 		s.ggaNotices = append([]string(nil), result.Notices...)
 	}
+}
+
+func (s *runtimeState) recordGGAInstallDeferred() {
+	if s != nil {
+		s.ggaInstallDeferred = true
+	}
+}
+
+// ggaManualActions returns the completion actions owed by the GGA steps.
+func (s *runtimeState) ggaManualActions() []string {
+	if s == nil {
+		return nil
+	}
+	actions := append([]string(nil), s.ggaNotices...)
+	if s.ggaInstallDeferred {
+		actions = append(actions, GGAHomebrewDeferredAction)
+	}
+	return actions
+}
+
+// deferredComponents returns the components whose install was deferred.
+func (s *runtimeState) deferredComponents() []model.ComponentID {
+	if s == nil || !s.ggaInstallDeferred {
+		return nil
+	}
+	return []model.ComponentID{model.ComponentGGA}
 }
 
 func (s *runtimeState) skipsGGAConfigVerification(homeDir string, component model.ComponentID, path string) bool {
@@ -928,7 +973,7 @@ func (r *installRuntime) stagePlan() pipeline.StagePlan {
 	if containsAgent(r.resolved.Agents, model.AgentPi) {
 		piAgentDir = piagent.AgentConfigPath(r.homeDir)
 	}
-	apply = append(apply, rollbackRestoreStep{id: "apply:rollback-restore", state: r.state, homeDir: r.homeDir, workspaceDir: r.workspaceDir, telemetryConfigDir: telemetryDir, piAgentDir: piAgentDir})
+	apply = append(apply, rollbackRestoreStep{id: "apply:rollback-restore", state: r.state, homeDir: r.homeDir, workspaceDir: r.workspaceDir, telemetryConfigDir: telemetryDir, piAgentDir: piAgentDir, codexHomeDir: codexRollbackRoot(r.homeDir, r.resolved.Agents)})
 	if telemetryDir != "" {
 		apply = append(apply, openCodeTelemetryStep{id: "opencode:telemetry-runtime", configDir: telemetryDir, state: r.state})
 	}
@@ -938,6 +983,8 @@ func (r *installRuntime) stagePlan() pipeline.StagePlan {
 	if r.piBackgroundProjection != nil {
 		apply = append(apply, piBackgroundProjectionStep{id: "pi:background-projection", plan: r.piBackgroundProjection})
 	}
+	// Before every prompt writer.
+	apply = append(apply, geminiLegacyRootSteps("agent:gemini-legacy-root", r.homeDir, r.workspaceDir, r.scope, r.resolved.Agents, nil)...)
 
 	// Before installing components, ensure modular agents have their system prompt hub.
 	// This ensures that SDD or Engram can inject their modules even if Persona is skipped.
@@ -1003,6 +1050,8 @@ func (r *installRuntime) stagePlan() pipeline.StagePlan {
 			codexPhaseModels:    r.selection.CodexPhaseModelAssignments,
 			codexEfforts:        r.selection.CodexModelAssignments,
 			codexCarrils:        r.selection.CodexCarrilModelAssignments,
+			claudeModels:        r.selection.ClaudeModelAssignments,
+			claudePhases:        r.selection.ClaudePhaseAssignments,
 			backgroundPolicy:    r.backgroundActivation != nil && r.backgroundActivation.Capability().Ready() && r.background.Effective == model.OpenCodeBackgroundOn,
 			codebuddyBackground: r.codebuddyBackground,
 			legacySDD:           false,
@@ -1019,8 +1068,12 @@ func (r *installRuntime) stagePlan() pipeline.StagePlan {
 	// persona replaces whole prompt files for some agents, so CodeGraph guidance
 	// injected before it would be dropped and re-added by the first sync.
 	for _, tool := range r.selection.CommunityTools {
-		apply = append(apply, communityToolInstallStep{id: "community-tool:" + string(tool), tool: tool, workspaceDir: r.workspaceDir, homeDir: r.homeDir, agents: r.resolved.Agents, state: r.state})
+		apply = append(apply, communityToolInstallStep{id: "community-tool:" + string(tool), tool: tool, workspaceDir: r.workspaceDir, homeDir: r.homeDir, agents: r.resolved.Agents, state: r.state, forceCommunityTools: r.forceCommunityTools})
 	}
+
+	// After every prompt writer, including community-tool guidance.
+	apply = append(apply, geminiModulesSteps("agent:gemini-modules", r.homeDir, r.workspaceDir, r.scope, r.resolved.Agents, nil)...)
+	apply = append(apply, antigravityRulesSteps("agent:antigravity-rules", r.homeDir, r.workspaceDir, r.scope, r.resolved.Agents, nil)...)
 
 	if needsCompatibilitySkillsRefresh(r.resolved.OrderedComponents) {
 		apply = append(apply, compatibilitySkillsRefreshStep{
@@ -1063,10 +1116,11 @@ func (s nativeReviewAgentStep) Run() error {
 	adapter := resolveAdapters([]model.AgentID{s.agent})[0]
 	target := componentInjectionDirScoped(s.homeDir, s.workspaceDir, s.scope, adapter)
 	res, err := reviewassets.InstallNativeAgents(target, adapter, reviewassets.InstallOptions{
-		ClaudeModelAssignments:    s.selection.ClaudeModelAssignments,
-		ClaudePhaseAssignments:    s.selection.ClaudePhaseAssignments,
-		KiroModelAssignments:      s.selection.KiroModelAssignments,
-		CodeGraphGuidanceMarkdown: nativeReviewCodeGraphGuidanceMarkdown(s.homeDir, s.selection.CommunityTools),
+		ClaudeModelAssignments:      s.selection.ClaudeModelAssignments,
+		ClaudePhaseAssignments:      s.selection.ClaudePhaseAssignments,
+		KiroModelAssignments:        s.selection.KiroModelAssignments,
+		AntigravityModelAssignments: s.selection.AntigravityModelAssignments,
+		CodeGraphGuidanceMarkdown:   nativeReviewCodeGraphGuidanceMarkdown(s.homeDir, s.selection.CommunityTools),
 	})
 	if err != nil {
 		return fmt.Errorf("install native review agents for %q: %w", s.agent, err)
@@ -1224,6 +1278,7 @@ func retiredSDDAgentBackupPaths(homeDir string, scope InstallScope, adapters []a
 // retiredOpenCodeSDDTarget is one OpenCode-family settings file that may hold
 // retired SDD agents, with the shared prompt directory retired beside it.
 type retiredOpenCodeSDDTarget struct {
+	homeDir  string
 	agent    model.AgentID
 	settings string
 	prompts  string
@@ -1245,7 +1300,7 @@ func retiredOpenCodeSDDTargets(homeDir, workspaceDir string, scope InstallScope,
 			// the global markdown agents beside it.
 			config := opencodeagent.ConfigPath(homeDir)
 			target := retiredOpenCodeSDDTarget{
-				agent: agent, settings: syncOpenCodeSettingsPath(homeDir, workspaceDir, scope, opencodeagent.NewAdapter()),
+				homeDir: homeDir, agent: agent, settings: syncOpenCodeSettingsPath(homeDir, workspaceDir, scope, opencodeagent.NewAdapter()),
 				agentDirs: []string{filepath.Join(config, "agent"), filepath.Join(config, "agents")},
 			}
 			if scope != ScopeWorkspace {
@@ -1257,6 +1312,17 @@ func retiredOpenCodeSDDTargets(homeDir, workspaceDir string, scope InstallScope,
 		}
 	}
 	return targets
+}
+
+// settingsPaths includes both global spellings, whose surviving entries may
+// still reference shared prompts even when project settings are selected.
+func (t retiredOpenCodeSDDTarget) settingsPaths() []string {
+	paths := []string{t.settings}
+	if t.prompts != "" {
+		config := filepath.Dir(filepath.Dir(t.prompts))
+		paths = append(paths, filepath.Join(config, "opencode.json"), filepath.Join(config, "opencode.jsonc"))
+	}
+	return dedupPaths(paths)
 }
 
 // retiredOpenCodeSDDSettingsSteps schedules the settings retirement for every
@@ -1315,7 +1381,15 @@ func (s retiredOpenCodeSDDSettingsStep) Run() error {
 	}
 	actions := settings.ManualActions()
 	if s.target.prompts != "" {
-		prompts, err := legacyassets.RetireOpenCodeSDDPrompts(s.target.prompts)
+		var references []string
+		for _, path := range s.target.settingsPaths() {
+			refs, err := opencodeactivation.SettingsFileReferences(path, s.target.homeDir)
+			if err != nil {
+				return err
+			}
+			references = append(references, refs...)
+		}
+		prompts, err := legacyassets.RetireOpenCodeSDDPrompts(s.target.prompts, references...)
 		if s.changedFiles != nil {
 			*s.changedFiles = append(*s.changedFiles, prompts.Removed...)
 		}
@@ -1371,14 +1445,14 @@ var openCodeSDKInstallTimeout = 2 * time.Minute
 // OpenCodeSDKInstallProposal returns nil when no SDK operation is needed.
 // A conflicting or unavailable package manager is never guessed.
 func OpenCodeSDKInstallProposal(homeDir string) (*OpenCodeSDKConsent, error) {
-	major, err := openCodeRuntimeMajorForManagedAssets()
+	needed, err := openCodeNeedsLocalPluginSDK()
 	if err != nil {
 		return nil, err
 	}
-	if major != opencodeactivation.RuntimeV2 {
+	if !needed {
 		return nil, nil
 	}
-	dependency, err := major.PluginDependency()
+	dependency, err := opencodeactivation.RuntimeV2.PluginDependency()
 	if err != nil {
 		return nil, err
 	}
@@ -1630,14 +1704,14 @@ func openCodeSDKDisplayVersion(version string) string {
 func (s openCodePluginDependencyPreflightStep) ID() string { return s.id }
 
 func (s openCodePluginDependencyPreflightStep) Run() error {
-	major, err := openCodeRuntimeMajorForManagedAssets()
+	needed, err := openCodeNeedsLocalPluginSDK()
 	if err != nil {
 		return err
 	}
-	if major != opencodeactivation.RuntimeV2 {
+	if !needed {
 		return nil
 	}
-	dependency, err := major.PluginDependency()
+	dependency, err := opencodeactivation.RuntimeV2.PluginDependency()
 	if err != nil {
 		return err
 	}
@@ -1957,11 +2031,15 @@ type agentRoutingGuidanceStep struct {
 	codexPhaseModels map[string]string
 	codexEfforts     map[string]model.CodexEffort
 	codexCarrils     map[string]string
+	claudeModels     map[string]model.ClaudeModelAlias
+	claudePhases     map[string]model.ClaudePhaseAssignment
 	backgroundPolicy bool
+
 	// codebuddyBackground is the managed background-delegation policy for the
 	// CodeBuddy orchestrator agent; nil makes the step default to enabled.
 	codebuddyBackground *bool
 	legacySDD           bool
+	promptOnly          bool // refresh prompt guidance only, installing no hooks
 	id                  string
 	agent               model.AgentID
 	homeDir             string
@@ -1989,6 +2067,10 @@ func (s agentRoutingGuidanceStep) Run() error {
 	options, err := scopedRoutingGuidanceOptions(s.homeDir, s.workspaceDir, s.scope, adapter, s.claudeModules)
 	if err != nil {
 		return err
+	}
+
+	if s.promptOnly {
+		return s.applyGuidance(adapter, options)
 	}
 
 	// Claude and CodeBuddy both load global and project settings (CodeBuddy's
@@ -2022,7 +2104,10 @@ func (s agentRoutingGuidanceStep) Run() error {
 	if s.changedFiles != nil && hooks.Changed {
 		*s.changedFiles = append(*s.changedFiles, hooks.Files...)
 	}
+	return s.applyGuidance(adapter, options)
+}
 
+func (s agentRoutingGuidanceStep) applyGuidance(adapter agents.Adapter, options agentguidance.RoutingOptions) error {
 	// Pi owns its prompt delivery, but old installs left only allowlisted
 	// Gentle AI sections in APPEND_SYSTEM.md. Retire those before skipping prompt
 	// injection so install and every sync path converge without recreating routing.
@@ -2047,6 +2132,7 @@ func (s agentRoutingGuidanceStep) Run() error {
 		settingsPath := routingGuidanceOptions(s.homeDir, s.workspaceDir, adapter).SettingsPath
 		// The default-agent plan must observe settings before the managed
 		// orchestrator is merged below; see opencodedefault.PrepareInstall.
+		var err error
 		defaultAgentPlan, err = opencodedefault.PrepareInstall(settingsPath)
 		if err != nil {
 			return fmt.Errorf("prepare OpenCode default agent: %w", err)
@@ -2088,6 +2174,10 @@ func (s agentRoutingGuidanceStep) Run() error {
 		options.CodexPhaseModelAssignments = s.codexPhaseModels
 		options.CodexModelAssignments = s.codexEfforts
 		options.CodexCarrilModelAssignments = s.codexCarrils
+	}
+	if s.agent == model.AgentClaudeCode {
+		options.ClaudeModelAssignments = s.claudeModels
+		options.ClaudePhaseAssignments = s.claudePhases
 	}
 	injected, err := agentguidance.InjectRoutingWithOptions(targetDir, s.agent, options)
 	if err != nil {
@@ -2456,6 +2546,34 @@ func installOpenCodeFamilyParityAgents(settingsPath string, agent model.AgentID)
 	specs := opencodeagents.Parity(agent)
 	agentsOverlay := make(map[string]any, len(specs))
 	for _, spec := range specs {
+		if spec.Name == "gentle-ai-worker" {
+			// Use the merge's view of the config. For malformed input, leave
+			// recovery or refusal to the existing JSON/JSONC merge policy.
+			root, _ := filemerge.UnmarshalJSONObject(raw)
+			agents, _ := root["agent"].(map[string]any)
+			if existing, present := agents[spec.Name]; present {
+				entry, ok := existing.(map[string]any)
+				if !ok {
+					continue
+				}
+				owned, err := opencodeagents.Shape(spec.Name, entry)
+				if err != nil {
+					return false, err
+				}
+				if !owned {
+					// A pins-only stub opts into the shipped worker with overrides.
+					pins := 0
+					for _, key := range [...]string{"model", "variant"} {
+						if _, ok := entry[key].(string); ok {
+							pins++
+						}
+					}
+					if pins == 0 || len(entry) != pins {
+						continue
+					}
+				}
+			}
+		}
 		entry, err := opencodeagents.Entry(spec)
 		if err != nil {
 			return false, err
@@ -2625,6 +2743,110 @@ func managedOrchestratorPromptFromSettings(raw []byte) (string, bool) {
 	return prompt, ok
 }
 
+// publishedGuidanceStep runs a publisher whose output file names depend on
+// the guidance the prompt writers staged, which does not exist when the run's
+// backup is taken. It snapshots exactly what the publisher may touch right
+// before it runs and restores that on rollback: files this run created are
+// removed, previous ones come back byte for byte, and an emptied directory
+// this run created is removed.
+type publishedGuidanceStep struct {
+	id           string
+	dir          string
+	paths        func() []string
+	publish      func() ([]string, error)
+	changedFiles *[]string
+	before       map[string]syncFileSnapshot
+	createdDir   bool
+}
+
+func (s *publishedGuidanceStep) ID() string { return s.id }
+
+func (s *publishedGuidanceStep) Run() (runErr error) {
+	if _, err := os.Lstat(s.dir); os.IsNotExist(err) {
+		s.createdDir = true
+	}
+	before, err := snapshotSyncFiles(s.paths())
+	if err != nil {
+		return fmt.Errorf("snapshot %s: %w", s.id, err)
+	}
+	s.before = before
+	defer func() {
+		if runErr != nil {
+			runErr = errors.Join(runErr, s.Rollback())
+		}
+	}()
+
+	files, err := s.publish()
+	if err != nil {
+		return err
+	}
+	if s.changedFiles != nil {
+		*s.changedFiles = append(*s.changedFiles, files...)
+	}
+	return nil
+}
+
+func (s *publishedGuidanceStep) Rollback() error {
+	err := restoreSyncFiles(s.before)
+	if s.createdDir {
+		// Only an emptied directory this run created is removed.
+		_ = os.Remove(s.dir)
+	}
+	return err
+}
+
+// antigravityRulesSteps schedules the publisher once when Antigravity is
+// selected; it writes beside the scoped prompt the writers staged. It
+// publishes the staged guidance as size-capped agy rule files, then retires
+// the sections older releases appended to the GEMINI.md agy also loads
+// (#5676, #1989, #5608).
+func antigravityRulesSteps(id, homeDir, workspaceDir string, scope InstallScope, agentIDs []model.AgentID, changedFiles *[]string) []pipeline.Step {
+	if !containsAgent(agentIDs, model.AgentAntigravity) {
+		return nil
+	}
+	baseDir := ResolveAgentConfigDir(scope, homeDir, workspaceDir)
+	return []pipeline.Step{&publishedGuidanceStep{
+		id:           id,
+		dir:          antigravityrules.RulesDir(baseDir),
+		paths:        func() []string { return antigravityRulesBackupPaths(homeDir, workspaceDir, scope, agentIDs) },
+		changedFiles: changedFiles,
+		publish: func() ([]string, error) {
+			published, err := antigravityrules.Publish(baseDir)
+			if err != nil {
+				return nil, fmt.Errorf("publish Antigravity rules: %w", err)
+			}
+			geminiCLIManaged := antigravityrules.GeminiCLIManaged(homeDir, agentIDs)
+			migrated, err := antigravityrules.MigrateLegacyPrompt(baseDir, geminiCLIManaged)
+			files := append(published.Files, migrated.Files...)
+			if err != nil {
+				return files, fmt.Errorf("retire Antigravity sections from GEMINI.md: %w", err)
+			}
+			if geminiCLIManaged {
+				return files, nil
+			}
+			// Without a managed Gemini CLI nothing imports the modules an
+			// earlier install published; they are Gentle AI's own leftovers.
+			retired, err := geminimodules.Retire(baseDir)
+			if err != nil {
+				return files, fmt.Errorf("retire Gemini CLI guidance modules: %w", err)
+			}
+			return append(files, retired.Files...), nil
+		},
+	}}
+}
+
+// antigravityRulesBackupPaths lists the rule files the publisher may write or
+// remove, the legacy GEMINI.md it may rewrite, and the Gemini CLI modules it
+// may retire.
+func antigravityRulesBackupPaths(homeDir, workspaceDir string, scope InstallScope, agentIDs []model.AgentID) []string {
+	if !containsAgent(agentIDs, model.AgentAntigravity) {
+		return nil
+	}
+	baseDir := ResolveAgentConfigDir(scope, homeDir, workspaceDir)
+	paths := append(antigravityrules.ManagedPaths(baseDir), antigravityrules.LegacyPromptPath(baseDir))
+	return append(paths, geminimodules.ManagedPaths(baseDir)...)
+}
+
 type piCodeGraphReconcileStep struct {
 	id, homeDir, workspaceDir string
 	selected                  bool
@@ -2765,6 +2987,7 @@ type rollbackRestoreStep struct {
 	workspaceDir       string
 	telemetryConfigDir string // Selected adapter authority, potentially outside HOME via XDG.
 	piAgentDir         string // Selected Pi adapter authority, never derived from the manifest.
+	codexHomeDir       string // Selected Codex CODEX_HOME override, potentially outside HOME.
 }
 
 type openCodeBackgroundActivationStep struct {
@@ -2800,10 +3023,18 @@ func (s rollbackRestoreStep) Rollback() error {
 	defer s.state.cleanupRollbackSnapshot()
 	manifest := s.state.manifest
 	var telemetryErr error
-	roots := rollbackRoots(s.homeDir, s.workspaceDir)
+	targets := make([]string, 0, len(manifest.Entries))
+	for _, entry := range manifest.Entries {
+		targets = append(targets, entry.OriginalPath)
+	}
+	roots := rollbackRoots(s.homeDir, s.workspaceDir, targets)
 	// guard:population pi-rollback-agent-root too-loose: Only the selected adapter directory extends restore roots; sibling and symlink escapes remain refused.
 	if s.piAgentDir != "" {
 		roots = append(roots, s.piAgentDir)
+	}
+	// guard:population codex-home-rollback-root too-loose: Only the CODEX_HOME override of a selected Codex adapter extends restore roots; unselected agents, isolated homes, and the default root add nothing.
+	if s.codexHomeDir != "" {
+		roots = append(roots, s.codexHomeDir)
 	}
 	if s.telemetryConfigDir != "" {
 		roots = append(roots, s.telemetryConfigDir)
@@ -2827,6 +3058,16 @@ func (s rollbackRestoreStep) Rollback() error {
 	return errors.Join(telemetryErr, (backup.RestoreService{Roots: roots}).Restore(manifest))
 }
 
+// codexRollbackRoot returns the CODEX_HOME override a selected Codex adapter
+// writes under, or "" when no override applies. The default ~/.codex already
+// lives under the home restore root.
+func codexRollbackRoot(homeDir string, agents []model.AgentID) string {
+	if !containsAgent(agents, model.AgentCodex) || !system.CodexHomeOverridden(homeDir) {
+		return ""
+	}
+	return system.CodexConfigDir(homeDir)
+}
+
 // rollbackRoots returns the directories this install/sync run could
 // legitimately have written under, for validating rollback's manifest
 // entries against a caller-known root instead of anything the manifest
@@ -2839,12 +3080,17 @@ func (s rollbackRestoreStep) Rollback() error {
 // Both values are exactly what backupTargets/syncBackupTargets used to
 // compute what this run actually snapshotted, so allowing rollback to
 // write within them is not wider than what this run could already do.
-func rollbackRoots(homeDir, workspaceDir string) []string {
+//
+// The product config directories this run's snapshot targets live under
+// (%APPDATA%\gga redirected outside the profile, issue #6030) come from
+// backup.WithConfigRoots, shared with the uninstall and standalone restores;
+// the targets only select which of those process-derived directories apply.
+func rollbackRoots(homeDir, workspaceDir string, targets []string) []string {
 	roots := []string{homeDir}
 	if workspaceDir != "" && workspaceDir != homeDir {
 		roots = append(roots, workspaceDir)
 	}
-	return roots
+	return backup.WithConfigRoots(roots, homeDir, targets)
 }
 
 type agentInstallStep struct {
@@ -3010,18 +3256,19 @@ type componentApplyStep struct {
 }
 
 type communityToolInstallStep struct {
-	id           string
-	tool         model.CommunityToolID
-	workspaceDir string
-	homeDir      string
-	agents       []model.AgentID
-	state        *runtimeState
+	id                  string
+	tool                model.CommunityToolID
+	workspaceDir        string
+	homeDir             string
+	agents              []model.AgentID
+	state               *runtimeState
+	forceCommunityTools bool
 }
 
 func (s communityToolInstallStep) ID() string { return s.id }
 
 func (s communityToolInstallStep) Run() error {
-	result, err := installCommunityToolWithHome(s.tool, s.workspaceDir, s.homeDir, communitytool.RunnerFunc(runCommand), communitytool.DetectorFunc(cmdLookPath))
+	result, err := s.install()
 	if err != nil {
 		return fmt.Errorf("install community tool %q: %w", s.tool, err)
 	}
@@ -3029,6 +3276,18 @@ func (s communityToolInstallStep) Run() error {
 		s.state.piCodeGraph = result.PiCodeGraph
 	}
 	return nil
+}
+
+// install keeps the unforced installer seam for every run that did not ask for
+// --force-community-tools and only routes through the options seam when the
+// flag is set.
+func (s communityToolInstallStep) install() (communitytool.Result, error) {
+	runner := communitytool.RunnerFunc(runCommand)
+	detector := communitytool.DetectorFunc(cmdLookPath)
+	if s.forceCommunityTools {
+		return installCommunityToolWithOptions(s.tool, s.workspaceDir, communitytool.InstallOptions{HomeDir: s.homeDir, ForceCommunityTools: true}, runner, detector)
+	}
+	return installCommunityToolWithHome(s.tool, s.workspaceDir, s.homeDir, runner, detector)
 }
 
 func (s componentApplyStep) ID() string {
@@ -3408,7 +3667,15 @@ func (s componentApplyStep) Run() error {
 		}
 		return nil
 	case model.ComponentGGA:
-		if !ggaAvailable(s.profile) {
+		installGGA := !ggaAvailable(s.profile)
+		if installGGA && s.profile.PackageManager == "brew" && !homebrewAvailable() {
+			// Missing Homebrew is an optional prerequisite, not a failed install
+			// (#3018): record a manual action and still apply the GGA
+			// configuration below. A present Homebrew that fails still fails.
+			s.state.recordGGAInstallDeferred()
+			installGGA = false
+		}
+		if installGGA {
 			// GGA not found on any known PATH — install it.
 			if s.profile.OS == "windows" {
 				if err := cleanupGGAInstallDir(); err != nil {
@@ -3419,7 +3686,7 @@ func (s componentApplyStep) Run() error {
 			if err != nil {
 				return fmt.Errorf("resolve install command for component %q: %w", s.component, err)
 			}
-			installErr := runCommandSequence(commands)
+			installErr := runCommandSequence(withResolvedBrewCommand(commands))
 			if installErr != nil {
 				if ggaAvailable(s.profile) {
 					// The GGA install script uses `set -e` and `read -p` for
@@ -3586,7 +3853,8 @@ func executeTUIInstall(homeDir string, selection model.Selection, resolved plann
 	runtime.piBackgroundProjection = preparePiBackgroundProjection(homeDir, &piBackgroundResolution, containsAgent(resolved.Agents, model.AgentPi))
 	orchestrator := pipeline.NewOrchestrator(pipeline.DefaultRollbackPolicy(), pipeline.WithFailurePolicy(pipeline.ContinueOnError), pipeline.WithProgressFunc(onProgress), pipeline.WithTerminalCleanup(runtime.state.cleanupRollbackSnapshot))
 	result := orchestrator.Execute(tuiInstallStagePlan(runtime))
-	result.ManualActions = append(result.ManualActions, runtime.state.ggaNotices...)
+	result.ManualActions = append(result.ManualActions, runtime.state.ggaManualActions()...)
+	result.DeferredComponents = runtime.state.deferredComponents()
 	if runtime.state.piCodeGraph != nil {
 		result.ManualActions = append(result.ManualActions, runtime.state.piCodeGraph.ManualActions...)
 	}
@@ -3701,6 +3969,21 @@ func resolveEngramInstalledPath(profile system.PlatformProfile) (string, bool) {
 		return standardHomebrewExecutable("engram")
 	}
 	return "", false
+}
+
+// GGAHomebrewDeferredAction is the manual action recorded when a GGA install is
+// skipped because Homebrew is not available. Completion renderers use it to
+// avoid reporting that GGA was installed.
+const GGAHomebrewDeferredAction = "gga was not installed because Homebrew is not available. Install Homebrew (https://brew.sh), then run `gentle-ai install --component gga`."
+
+// homebrewAvailable reports whether brew is on PATH or at a standard Homebrew
+// prefix, the same locations resolveBrewCommand uses.
+func homebrewAvailable() bool {
+	if _, err := cmdLookPath("brew"); err == nil {
+		return true
+	}
+	_, found := standardHomebrewExecutable("brew")
+	return found
 }
 
 // resolveBrewCommand avoids environment-sensitive shell profile probing. The
@@ -3890,6 +4173,11 @@ func installBackupTargets(homeDir, workspaceDir string, scope InstallScope, sele
 				}
 			}
 		}
+		if component == model.ComponentEngram {
+			for _, path := range antigravityLegacyEngramPluginPaths(homeDir, workspaceDir, scope, adapters) {
+				paths[path] = struct{}{}
+			}
+		}
 		// Persona backup captures every managed output-style file, not just the
 		// selected one, so a failed persona switch can restore the file its
 		// cleanup removed. Backup-only: verification stays on the selected file.
@@ -3924,6 +4212,12 @@ func installBackupTargets(homeDir, workspaceDir string, scope InstallScope, sele
 		paths[path] = struct{}{}
 	}
 	for _, path := range retiredSDDAssetBackupPaths(homeDir, workspaceDir, scope, resolved.Agents) {
+		paths[path] = struct{}{}
+	}
+	for _, path := range antigravityRulesBackupPaths(homeDir, workspaceDir, scope, resolved.Agents) {
+		paths[path] = struct{}{}
+	}
+	for _, path := range geminiModulesBackupPaths(homeDir, workspaceDir, scope, resolved.Agents) {
 		paths[path] = struct{}{}
 	}
 	for _, adapter := range adapters {
@@ -4084,7 +4378,8 @@ func routingGuidancePaths(homeDir, workspaceDir string, scope InstallScope, adap
 }
 
 // routingGuidancePathsWithClaudeModules also takes install's explicit Claude
-// module opt-in, which the routing step receives too.
+// module opt-in. Global Codex modules need no flag and are selected by the
+// scoped options resolver.
 func routingGuidancePathsWithClaudeModules(homeDir, workspaceDir string, scope InstallScope, adapters []agents.Adapter, claudeModules bool) []string {
 	paths := []string{}
 	for _, adapter := range adapters {
@@ -4158,6 +4453,10 @@ func componentPathsWithWorkspaceScoped(homeDir, workspaceDir string, scope Insta
 					if p := adapter.SettingsPath(homeDir); p != "" {
 						paths = append(paths, p)
 					}
+					// Engram registration is plugin-owned (#797); declaring
+					// the assets snapshots them, so sync reports only plugin
+					// files whose bytes really changed (#5614).
+					paths = append(paths, engram.AntigravityPluginAssetPaths(targetDir)...)
 				}
 			case model.StrategyMergeIntoYAML:
 				if p := adapter.MCPConfigPath(targetDir, "engram"); p != "" {
@@ -4238,12 +4537,9 @@ func componentPathsWithWorkspaceScoped(homeDir, workspaceDir string, scope Insta
 						// Context7 injection writes ~/.claude.json (issue #1868).
 						paths = append(paths, claude.UserConfigPath(homeDir))
 					} else {
-						// Workspace scope writes <project-root>/.mcp.json, the file
-						// Claude Code loads project-scoped MCP servers from (issue #2213).
-						// The legacy .claude/settings.json block is a best-effort
-						// cleanup, not a guaranteed write, so it is not declared as a
-						// verification target (declaring it would force a false-negative
-						// when the file never existed).
+						// Workspace scope writes <workspace>/.mcp.json, the
+						// project-scoped file Claude Code loads MCP servers
+						// from (issue #2213).
 						paths = append(paths, filepath.Join(targetDir, ".mcp.json"))
 					}
 					break
@@ -4379,13 +4675,11 @@ func routingGuidanceOptions(homeDir, workspaceDir string, adapter agents.Adapter
 	return options
 }
 
-// scopedRoutingGuidanceOptions extends routingGuidanceOptions with the one
-// scope-dependent choice: a global Claude install continues the module pilot
-// whose ledger is already installed under homeDir (#5256), and creates it only
-// when claudeModules carries install's explicit opt-in. Otherwise, in the
-// workspace scope and for every other agent the options are unchanged. The
-// ledger is always looked up, so a ledger that cannot be inspected is an error
-// with or without the opt-in.
+// scopedRoutingGuidanceOptions extends routingGuidanceOptions with global-only
+// module delivery. Codex uses modules by default in global install and sync,
+// while workspace Codex stays monolithic. Claude continues its explicit pilot
+// opt-in and any installed pilot. The Claude ledger is always looked up, so a
+// ledger that cannot be inspected is an error with or without the opt-in.
 //
 // The routing step and the install/sync snapshot planner both resolve through
 // here, so the snapshot covers the core, every module and the ledger. After a
@@ -4395,7 +4689,14 @@ func routingGuidanceOptions(homeDir, workspaceDir string, adapter agents.Adapter
 // safe or atomic.
 func scopedRoutingGuidanceOptions(homeDir, workspaceDir string, scope InstallScope, adapter agents.Adapter, claudeModules bool) (agentguidance.RoutingOptions, error) {
 	options := routingGuidanceOptions(homeDir, workspaceDir, adapter)
-	if scope != ScopeGlobal || adapter.Agent() != model.AgentClaudeCode {
+	if scope != ScopeGlobal {
+		return options, nil
+	}
+	if adapter.Agent() == model.AgentCodex {
+		options.CodexGlobalModules = true
+		return options, nil
+	}
+	if adapter.Agent() != model.AgentClaudeCode {
 		return options, nil
 	}
 	pilot, err := agentguidance.ClaudeGlobalModulePaths(homeDir)
@@ -4425,6 +4726,19 @@ func routingGuidanceDir(homeDir, workspaceDir string, scope InstallScope, adapte
 // components write to workspaceDir instead of the selected agent's global config root.
 func componentInjectionDirScoped(homeDir, workspaceDir string, scope InstallScope, adapter agents.Adapter) string {
 	return ResolveAgentConfigDir(scope, homeDir, workspaceDir)
+}
+
+// antigravityLegacyEngramPluginPaths returns the Engram plugin assets older
+// gentle-ai versions wrote under antigravity-cli/plugins. Engram injection
+// retires them (#5930), so they are backup-only targets: never verified.
+func antigravityLegacyEngramPluginPaths(homeDir, workspaceDir string, scope InstallScope, adapters []agents.Adapter) []string {
+	var paths []string
+	for _, adapter := range adapters {
+		if adapter.Agent() == model.AgentAntigravity {
+			paths = append(paths, engram.AntigravityLegacyPluginAssetPaths(componentInjectionDirScoped(homeDir, workspaceDir, scope, adapter))...)
+		}
+	}
+	return paths
 }
 
 // piPersonaConfigPaths returns the Pi persona state files managed by install.
@@ -4515,11 +4829,14 @@ func openCodeSDDPluginPaths(adapter agents.Adapter, targetDir string) []string {
 	return paths
 }
 
-// verificationComponentPaths excludes retired Codex SDD profiles and Pi's
-// mcp.json from active health checks. Pi Engram is native-only (gentle-engram),
-// so Engram provisioning writes mcp.json only to migrate mcp-adapter.json
-// servers and its absence is healthy (#5103). The shared component path
-// inventory retains both for snapshots and rollback of user-owned files.
+// verificationComponentPaths excludes retired Codex SDD profiles, Pi's
+// mcp.json, and Antigravity's global mcp_config.json from active health checks.
+// Pi Engram is native-only (gentle-engram), so Engram provisioning writes
+// mcp.json only to migrate mcp-adapter.json servers and its absence is healthy
+// (#5103). Antigravity Engram registration is plugin-owned (#797): Engram only
+// removes a managed duplicate from the global config and never creates it. The
+// shared component path inventory retains them for snapshots and rollback of
+// user-owned files.
 func verificationComponentPaths(homeDir, workspaceDir string, scope InstallScope, selection model.Selection, adapters []agents.Adapter, component model.ComponentID) []string {
 	paths := componentPathsWithWorkspaceScoped(homeDir, workspaceDir, scope, selection, adapters, component)
 	if component != model.ComponentEngram {
@@ -4535,7 +4852,7 @@ func verificationComponentPaths(homeDir, workspaceDir string, scope InstallScope
 					excluded[profile] = true
 				}
 			}
-		case model.AgentPi:
+		case model.AgentPi, model.AgentAntigravity:
 			if config := adapter.MCPConfigPath(targetDir, "engram"); config != "" {
 				excluded[config] = true
 			}
@@ -4641,7 +4958,22 @@ func runPostApplyVerification(input postApplyVerificationInput) verify.Report {
 	checks = append(checks, antigravityCollisionCheck(input.Resolved.Agents)...)
 	checks = append(checks, openCodeConfigChecks(input.HomeDir, input.WorkspaceDir, input.Resolved.Agents)...)
 
-	return verify.BuildReport(verify.RunChecks(context.Background(), checks))
+	results := verify.RunChecks(context.Background(), checks)
+	return verify.BuildReport(withPiEngramCompatibility(results, input.Resolved.Agents, input.Resolved.OrderedComponents))
+}
+
+// Only add a result for a confirmed incompatibility, keeping the normal
+// verification output unchanged. Existing hard failures still roll back.
+func withPiEngramCompatibility(results []verify.CheckResult, agents []model.AgentID, components []model.ComponentID) []verify.CheckResult {
+	if !containsAgent(agents, model.AgentPi) || !hasComponent(components, model.ComponentEngram) {
+		return results
+	}
+	if err := engram.VerifyPiInstanceIdentity(context.Background()); err != nil {
+		return append(results, verify.CheckResult{
+			ID: "verify:pi:engram:instance-id", Status: verify.CheckStatusFailed, Error: err.Error(), NoRollback: true,
+		})
+	}
+	return results
 }
 
 func openCodeConfigChecks(homeDir, workspaceDir string, agentIDs []model.AgentID) []verify.Check {
@@ -4750,10 +5082,10 @@ func engramInstallCommand(agentIDs []model.AgentID) string {
 }
 
 // antigravityCollisionCheck returns a soft verify check that warns the user
-// when Antigravity and Gemini CLI are selected together. These agents
-// intentionally share ~/.gemini/GEMINI.md because Antigravity uses a
-// Gemini-compatible prompt surface; the last synced agent routing guidance
-// controls the shared gentle-ai:agent-routing section.
+// when Antigravity and Gemini CLI are selected together. Antigravity reads its
+// Gentle AI guidance from published agy rules, but agy also loads the
+// ~/.gemini/GEMINI.md Gemini CLI owns, which keeps only user content and the
+// import lines agy does not expand.
 func antigravityCollisionCheck(agents []model.AgentID) []verify.Check {
 	hasAntigravitySurface := false
 	hasGemini := false
@@ -4771,13 +5103,14 @@ func antigravityCollisionCheck(agents []model.AgentID) []verify.Check {
 	return []verify.Check{
 		{
 			ID:          "verify:antigravity:rules-collision",
-			Description: "Antigravity and Gemini CLI share ~/.gemini/GEMINI.md",
+			Description: "Antigravity also loads the Gemini CLI prompt ~/.gemini/GEMINI.md",
 			Soft:        true,
 			Run: func(context.Context) error {
+				// refusal:by-design human-authority: keeping Gemini CLI selected beside Antigravity is the user's choice
 				return fmt.Errorf(
-					"Antigravity and Gemini CLI write rules to ~/.gemini/GEMINI.md\n" +
-						"Antigravity intentionally uses the Gemini-compatible global prompt surface; the last synced agent routing guidance controls the shared gentle-ai:agent-routing section.\n" +
-						"Prefer Antigravity for new installs; keep Gemini CLI selected only when you intentionally want that legacy prompt to be the active one.",
+					"Antigravity loads its Gentle AI guidance from ~/.gemini/config/rules/gentle-ai-*.md and also loads ~/.gemini/GEMINI.md, which Gemini CLI owns.\n" +
+						"Gemini CLI keeps only your content and @./gentle-ai/... import lines there, which Antigravity does not expand, so its sessions do not load the Gemini CLI guidance.\n" +
+						"Keep Gemini CLI selected only if you also use it; otherwise remove it from your Gentle AI selection.",
 				)
 			},
 		},
@@ -4823,12 +5156,9 @@ func (s checkDependenciesStep) Run() error {
 		}
 	}
 
-	// Run detection but do NOT write to stdout/stderr — this step runs
-	// inside the Bubble Tea alternate screen in TUI mode, so any raw
-	// output corrupts the display (see issue #2). Missing deps are
-	// surfaced on the TUI complete screen and by the actual install steps
-	// failing with real error messages.
-	_ = system.DetectDependencies(context.Background(), s.profile)
+	// This step never prints (it runs inside the Bubble Tea alternate screen;
+	// see issue #2). Missing deps are surfaced on the TUI complete screen and
+	// by the install steps failing with real error messages.
 	for _, agent := range s.selection.Agents {
 		// Only Pi executes package commands (its already-present `pi`
 		// subcommands and npm-based Engram initialization — see

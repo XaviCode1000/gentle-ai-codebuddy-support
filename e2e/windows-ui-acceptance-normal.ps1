@@ -20,9 +20,9 @@ if ($env:USERNAME -ne 'GentleLab35' -or $principal.IsInRole([Security.Principal.
     $identity.User.Value -ne $control.NormalSID -or $proof.SID -ne $identity.User.Value -or $proof.QualifiedProcessId -ne $PID -or
     -not $control.Nonce -or $proof.Nonce -cne $control.Nonce -or $proof.Elevated -ne $false -or $proof.CandidateExecuted -ne $false -or
     $proof.Result -ne 'QUALIFIED_BEFORE_CANDIDATE' -or @($proof.CredentialVariableNames).Count -ne 0 -or
-    $proof.JobPhysicalReadback -ne $true -or $proof.FixedGuestVolumeReadback -ne $true -or $proof.JobMemoryBytes -ne 3221225472 -or
-    $proof.JobActiveProcessLimit -ne 64 -or $proof.JobCPUFlags -ne 5 -or $proof.JobCPURate -ne $rate -or
-    $rate -ne [math]::Floor(10000 / [Environment]::ProcessorCount) -or $proof.FileSystem -ne 'NTFS' -or
+    $proof.JobPhysicalReadback -ne $true -or $proof.FixedGuestVolumeReadback -ne $true -or $proof.JobMemoryBytes -ne 8589934592 -or
+    $proof.JobActiveProcessLimit -ne 512 -or $proof.JobCPUFlags -ne 5 -or $proof.JobCPURate -ne $rate -or
+    $rate -ne [math]::Min(10000, [math]::Floor(40000 / [Environment]::ProcessorCount)) -or $proof.FileSystem -ne 'NTFS' -or
     $volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 3 -or $volume.Size -lt 3000000000 -or $volume.Size -gt 3221225472 -or
     $proof.DiskCapacityBytes -ne $volume.Size -or $os.Caption -notlike '*Windows 11 Enterprise*' -or $os.BuildNumber -ne '26100' -or
     $os.ProductType -ne 1 -or @($cpu | Where-Object Architecture -ne 9).Count -ne 0 -or -not [Environment]::Is64BitProcess) {
@@ -39,7 +39,7 @@ foreach ($path in @('R:\', $work)) {
     }
 }
 # Gate above precedes all product operations. No SDK, network helper, or replacement installer here.
-if ((Get-FileHash -LiteralPath 'C:\lab-input\windows-owned-settings.test.mjs' -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'b5a9f6db8859bd22f929e9cfc68a6a84bff5dd9ba78e21b1d41e4956d095b0ea') {
+if ((Get-FileHash -LiteralPath 'C:\lab-input\windows-owned-settings.test.mjs' -Algorithm SHA256).Hash.ToLowerInvariant() -cne '72e3c4685a9d240ca5e49f96a97008a7f4cb7f3fc21cae341e54fcfa3ca633ea') {
     throw 'Owned settings fixture digest differs; no product execution'
 }
 $channel = (Read-Bounded 'C:\lab-input\selected-channel.data-only.txt' 32).Trim()

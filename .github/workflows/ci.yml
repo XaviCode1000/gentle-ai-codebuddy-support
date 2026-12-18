@@ -14,6 +14,14 @@ on:
     # 03:00 UTC daily — full Tier 1+2+3 across all platforms as a safety net
     - cron: "0 3 * * *"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Abort stalled cache segments; a cache miss never skips execution.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "2"
+
 jobs:
   opencode-v2-contracts:
     name: OpenCode V2 Released SDK Contracts
@@ -56,6 +64,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Go
+        timeout-minutes: 4
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
         with:
           go-version-file: go.mod
@@ -63,16 +72,30 @@ jobs:
       - name: Check Go formatting
         run: go run ./internal/gofmtcheck
 
-  unit-tests:
-    name: Unit Tests
+  # `go test ./...` in one job took ~534s, ~410s of it internal/cli alone, and
+  # the benchmark evidence then ran after it. The same work now runs in five
+  # parallel jobs (three internal/cli shards, every other package, and the
+  # benchmarks with the dead-code ratchet), and `Unit Tests` below is the
+  # required gate over all of them, so none of this stops blocking a merge.
+  #
+  # The shards are the Windows Full Suite selectors grouped by its measured
+  # cost. TestCIUnitTestsCLIShardsCoverEveryTestName proves they claim every
+  # internal/cli test exactly once, so no test can fall out unnoticed.
+  unit-tests-cli:
+    name: Unit Tests (internal/cli ${{ matrix.shard.name }})
     needs: go-format
-    if: always()
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: a-m-o
+            run: ^Test[A-MO]
+          - name: n-p-q-s-z
+            run: ^Test[NPQS-Z]
+          - name: r
+            run: ^TestR|^Example|^Fuzz
     steps:
-      - name: Require successful Go format
-        if: needs.go-format.result != 'success'
-        run: exit 1
-
       - name: Checkout exact event candidate
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
@@ -80,12 +103,58 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Go
+        timeout-minutes: 4
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
         with:
           go-version-file: go.mod
 
-      - name: Run unit tests
-        run: go test ./...
+      - name: Run internal/cli shard
+        run: |
+          # A selector that matches nothing would pass without running a test.
+          selected=$(go test ./internal/cli -list '${{ matrix.shard.run }}' | grep -c '^Test' || true)
+          echo "shard ${{ matrix.shard.name }}: $selected test(s) match ${{ matrix.shard.run }}"
+          test "$selected" -gt 0
+          go test ./internal/cli -run '${{ matrix.shard.run }}'
+
+  unit-tests-rest:
+    name: Unit Tests (other packages)
+    needs: go-format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact event candidate
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Go
+        timeout-minutes: 4
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests outside internal/cli
+        run: |
+          packages=$(go list ./... | grep -v '/internal/cli$')
+          test -n "$packages"
+          go test $packages
+
+  unit-tests-bench:
+    name: Unit Tests (benchmarks and dead code)
+    needs: go-format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact event candidate
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Go
+        timeout-minutes: 4
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
+        with:
+          go-version-file: go.mod
 
       - name: Build, vet, and test benchmark module
         working-directory: bench
@@ -102,6 +171,7 @@ jobs:
             def completed_once($id):
               [.journeys[] | select(.id == $id)] as $matches
               | ($matches | length == 1) and ($matches[0].status == "completed");
+            completed_once("j129-correction-request-unavailable-zero-budget") and
             completed_once("j51-negotiated-status-correction-continuation") and
             completed_once("j59-current-status-and-start-ignore-sibling-worktree-transaction") and
             completed_once("j60-explicit-active-lineage-keeps-four-lens-correction-and-validator-flow") and
@@ -152,9 +222,8 @@ jobs:
             completed_once("j97-opencode-custom-agent-model-picker-runtime")
           ' "$RUNNER_TEMP/bench-model-picker.json"
 
-      # Lives in this job, not the format job, because only Unit Tests is a
-      # required status check on main. A guard that cannot block a merge is
-      # decoration.
+      # Blocks merges through the Unit Tests gate below, the required status
+      # check on main. A guard that cannot block a merge is decoration.
       # Ratchet, not a clean gate: the repository already carries 230 functions
       # nothing reaches from main, most of them legitimate. This fails only when
       # a NEW one appears. It exists because InstallCommandsForDep survived with
@@ -162,6 +231,24 @@ jobs:
       # it would have performed.
       - name: Check for new unreachable functions
         run: ./scripts/deadcode-ratchet.sh
+
+  # The required status check: it fails unless go-format and every job above
+  # succeeded, including when one of them was skipped or cancelled.
+  unit-tests:
+    name: Unit Tests
+    needs: [go-format, unit-tests-cli, unit-tests-rest, unit-tests-bench]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful Go format
+        if: needs.go-format.result != 'success'
+        run: exit 1
+
+      - name: Require every unit test job to succeed
+        run: |
+          test '${{ needs.unit-tests-cli.result }}' = success
+          test '${{ needs.unit-tests-rest.result }}' = success
+          test '${{ needs.unit-tests-bench.result }}' = success
 
   claude-network-none:
     name: Claude Network-None Runtime (Required)
@@ -225,6 +312,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Go
+        timeout-minutes: 4
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
         with:
           go-version-file: go.mod
@@ -263,6 +351,39 @@ jobs:
           go test -v ./internal/reviewtransaction -count=1 -run $selector
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # The staged selection.json is the provision helper's six-field ABI; a
+      # scoped update that leaks the Scope field makes the provisioner refuse
+      # the whole update (#5923). This lane is the only PR-time Windows
+      # execution path, so the contract test runs here or the regression is
+      # only caught after merge.
+      - name: Run native Windows staged selection ABI test
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $selector = '^TestUserWindowsStagedSelectionKeepsSixFieldABI$'
+          $selected = @(go test ./internal/shellinstaller -list $selector | Where-Object { $_ -match '^Test' })
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list the staged Windows selection ABI test' }
+          if ($selected.Count -ne 1) { throw "Missing staged Windows selection ABI test: $($selected -join ', ')" }
+          go test -v ./internal/shellinstaller -count=1 -run $selector -timeout=10m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The launch trust boundary reads and hashes the whole supervisor.exe on
+      # every start; the probe below reports what that actually costs on this
+      # runner (cold first read, then warm repeats) so any caching decision is
+      # made from measured cost. It never fails on timing. The Defender
+      # exclusions above cover the workspace, so these numbers are the
+      # compute+IO floor, not the Defender-inclusive user experience.
+      - name: Run native Windows launch boundary timing probe
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $selector = '^TestUserWindowsLaunchBoundaryTiming$'
+          $selected = @(go test ./internal/shellinstaller -list $selector | Where-Object { $_ -match '^Test' })
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list native Windows launch boundary timing probe' }
+          if ($selected.Count -ne 1) { throw "Missing native Windows launch boundary timing probe: $($selected -join ', ')" }
+          go test -v ./internal/shellinstaller -count=1 -run $selector -timeout=10m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build native test binary
         shell: pwsh
         run: go build -trimpath -ldflags="-s -w -X main.version=ci" -o "$env:RUNNER_TEMP\gentle-ai.exe" ./cmd/gentle-ai
@@ -290,8 +411,6 @@ jobs:
             'TestConcurrentStoreLockRecoverersCannotBothWin',
             'TestAuthorityLockCancellationPreservesSentinelAndCallerDeadline',
             'TestCompactStatusLoadContextCancelsUnderExclusiveMaintenance',
-            'TestRepairClassifiedAuthorityConcurrentExecutionCommitsAndReplays',
-            'TestRepairClassifiedAuthorityResumesEachDurablePhase',
             'TestNegotiatedStatusUnderUnavailableProcessTempOffersFreshStartOnBothContracts',
             'TestNegotiatedStatusUnderUnavailableProcessTempResolvesWorkspaceOverlayBaseRef',
             'TestNegotiatedStatusUnderUnavailableProcessTempContinuesCompactCorrection',
@@ -352,6 +471,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Go
+        timeout-minutes: 4
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
         with:
           go-version-file: go.mod
@@ -396,6 +516,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Go
+        timeout-minutes: 4
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c  # v6.4.0
         with:
           go-version-file: go.mod

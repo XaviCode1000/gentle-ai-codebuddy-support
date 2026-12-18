@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
 // TestRuntimeBudgetLeavesContractResultLimitsUnchanged pins the output side of
@@ -68,12 +68,16 @@ func TestTargetedValidatorContractDoesNotPromiseOmittedGeneratedContent(t *testi
 	for _, required := range []string{
 		`"content_omitted": true`,
 		"Its content hunks are not in this input, so the summary alone never verifies a claim about what those hunks say.",
-		"Use it whenever a check turns on a generated path's omitted content, because that content reaches you no other way.",
 		"When a check turns on a generated path's omitted content and you cannot run that command, that check carries no verdict: mark it unavailable rather than reading one out of the summary.",
 	} {
 		if !strings.Contains(contract.PromptInstruction, required) {
 			t.Fatalf("targeted validator briefing omits the generated-path route: missing %q", required)
 		}
+	}
+	// The command route lives in the runtime-conditional paragraph, so it
+	// reaches only a runtime that can actually run the command.
+	if route := "Use it whenever a check turns on a generated path's omitted content, because that content reaches you no other way."; !strings.Contains(TargetedValidatorInspectionInstruction(model.AgentCodex), route) {
+		t.Fatalf("tool-capable targeted validator briefing omits the generated-path command route: missing %q", route)
 	}
 }
 
@@ -131,6 +135,19 @@ func TestRefuterPromptAppliesSeverityRules(t *testing.T) {
 		if !strings.Contains(contract.PromptInstruction, required) {
 			t.Fatalf("refuter prompt omits severity rule %q:\n%s", required, contract.PromptInstruction)
 		}
+	}
+}
+
+// TestRefuterPromptEchoesRequestHash pins #5597/#5415: the request carries
+// request_hash while the result schema requires refuter_request_hash and
+// admission compares the two exactly, so the prompt must name the mapping.
+func TestRefuterPromptEchoesRequestHash(t *testing.T) {
+	contract, err := ContractFor(RoleRefuter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Echo the input request_hash as refuter_request_hash."; !strings.Contains(contract.PromptInstruction, want) {
+		t.Fatalf("refuter prompt omits %q:\n%s", want, contract.PromptInstruction)
 	}
 }
 

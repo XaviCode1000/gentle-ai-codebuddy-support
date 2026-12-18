@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -159,11 +160,11 @@ const (
 )
 
 type ArtifactAdmissionRequest struct {
-	ExpectedSubject   ArtifactSubject
-	FrozenContext     FrozenCandidateContext
-	EchoedSubjectHash string
-	Inspection        ArtifactInspection
-	Result            LensResult
+	ExpectedSubject      ArtifactSubject
+	FrozenContext        FrozenCandidateContext
+	CanonicalSubjectHash string
+	Inspection           ArtifactInspection
+	Result               LensResult
 	// CandidateCausalFindingIDs is the canonical set whose claimed candidate
 	// causality the provider verified against repository-derived changed-line
 	// evidence before admission.
@@ -230,12 +231,12 @@ func safeAdmissionLocation(code, value, reason string) string {
 		}
 		return value
 	}
-	if code == "evidence_path_out_of_scope" || code == "proof_path_out_of_scope" {
+	if code == "proof_path_out_of_scope" {
 		// The offending citation names an unknown repository path, so the token
 		// itself must still parse as a clean path:line shape before it may be
 		// echoed; malformed tokens (absolute paths, traversal, punctuation) stay
 		// scrubbed and are named only by the generic reason.
-		if reason != "unknown_or_malformed_repository_path" || locationErr != nil {
+		if (reason != "unknown_or_malformed_repository_path" && reason != artifactAmbiguousCitationReason) || locationErr != nil {
 			return ""
 		}
 		return value
@@ -387,20 +388,13 @@ func (admission ArtifactAdmission) Validate(subject ArtifactSubject, canonicalPa
 	return ValidateArtifactSubject(subject)
 }
 
-// artifactRecaptureContinuation is the continuation shared by the two subject
-// echo rejections. Both are raised before AdmitArtifact returns any canonical
-// lens result, and the capture command appends to the store only after
-// admission succeeds, so a rejected admission leaves the immutable lens slot
-// unconsumed and the store revision unmoved. Stating that once, in one place,
-// is what keeps the two messages from drifting into promising different
-// recoveries for the same recoverable state.
+// Rejected admission does not consume the immutable lens slot.
 const artifactRecaptureContinuation = "the rejected admission did not consume the lens slot, " +
-	"so re-run the lens and invoke gentle-ai review capture-result again on the same lineage " +
-	"with a result that echoes the binding's top-level subject_hash"
+	"so re-run the lens and invoke gentle-ai review capture-result again on the same lineage"
 
 // AdmitArtifact performs the single provider-owned admission decision. It
-// validates subject echo, completed full-manifest inspection, result shape,
-// and candidate scope before returning a canonical lens result.
+// validates the canonical result's subject, completed full-manifest
+// inspection, result shape, and candidate scope.
 func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensResult, ArtifactAdmission, error) {
 	admission := ArtifactAdmission{
 		Schema: ArtifactAdmissionSchema, SubjectHash: request.ExpectedSubject.SubjectHash,
@@ -420,29 +414,13 @@ func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensR
 	if len(request.RawPayload) == 0 || len(request.CanonicalPayload) == 0 {
 		return fail(ArtifactAdmissionIncomplete, "raw and canonical reviewer payloads are required")
 	}
-	if request.EchoedSubjectHash == "" {
-		// Name the continuation explicitly: a rejected admission never consumes
-		// the immutable lens slot, so without this guidance an operator holding
-		// only the preserved incident payload has no discoverable way forward
-		// (community report, PR #1801). The decision stays "incomplete" so the
-		// machine-readable shape is extended, never reshaped.
-		return fail(ArtifactAdmissionIncomplete,
-			"reviewer result omitted the provider-owned artifact subject: "+artifactRecaptureContinuation+
-				" and a completed inspection envelope")
+	// At capture this is provider-owned; readback supplies the stored
+	// canonical result's hash so corrupt envelopes are still rejected.
+	if request.CanonicalSubjectHash == "" {
+		return fail(ArtifactAdmissionIncomplete, "canonical reviewer result omitted the provider-owned artifact subject")
 	}
-	if request.EchoedSubjectHash != request.ExpectedSubject.SubjectHash {
-		// The omitted-subject sibling immediately above is the SAME block with
-		// the same way out. Both are raised here, before any store append, so
-		// neither consumes the immutable slot -- yet only the omission said so,
-		// leaving an echoed-but-wrong subject naming the fault and no way
-		// forward. The expected subject hash is handed back because it is the
-		// one value the reviewer cannot derive from the failure alone; every
-		// other binding_mismatch below is a frozen-context or finding-shape
-		// fault whose fix is not "echo this hash", so none of them borrows this
-		// wording.
-		return fail(ArtifactAdmissionBindingMismatch,
-			"reviewer result echoed a different artifact subject: "+artifactRecaptureContinuation+
-				", which is "+request.ExpectedSubject.SubjectHash)
+	if request.CanonicalSubjectHash != request.ExpectedSubject.SubjectHash {
+		return fail(ArtifactAdmissionBindingMismatch, "canonical reviewer result carries a different artifact subject: expected "+request.ExpectedSubject.SubjectHash)
 	}
 	// Bind the candidate the way the negotiated subject schema binds it.
 	// ValidateArtifactSubject above already rejected every other schema, and it
@@ -512,41 +490,21 @@ func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensR
 	resolveBasename := candidateBasenameResolver(request.FrozenContext.ChangedPathManifest)
 	seenFindingIDs := make(map[string]struct{}, len(canonical.Findings))
 	wantCandidateCausalIDs := make([]string, 0)
-	for _, evidence := range canonical.Evidence {
-		// Issue #4256: whether inspection was completed is decided primarily,
-		// above, by the typed request.Inspection.Status field -- by the time
-		// this loop runs, Status is guaranteed "completed" (unavailable and
-		// every other non-completed value already returned above). Free-text
-		// evidence is ordinarily the reviewer's own citations and rationale,
-		// not a second inspection-completeness signal, so this admission no
-		// longer treats a bare word like "unavailable" as disqualifying:
-		// evidence such as "the fixture was unavailable in the previous
-		// release" is ordinary review prose and must be admitted.
-		//
-		// A narrow defense-in-depth backstop remains (review finding
-		// R4-false-completion-backstop-removed): Status is produced by a
-		// non-deterministic model, so a reviewer that could not read the
-		// candidate but leaves Status at "completed" -- the schema's own
-		// first example -- while its evidence names a read/access failure in
-		// the same narrow phrase family evidenceReportsUnavailableInspection
-		// already recognizes (never a bare "unavailable") must still be
-		// caught here, not admitted as a false completion.
-		if evidenceReportsUnavailableInspection(evidence) {
-			return fail(ArtifactAdmissionIncomplete,
-				"reviewer evidence reports the candidate could not be inspected even though inspection.status is \"completed\"; "+
-					"declare inspection.status: \"unavailable\" with a non-empty inspection.reason instead of describing the failure only in evidence: "+
-					artifactRecaptureContinuation)
-		}
-		outside, offender, lookupErr := referenceOutsideRepository(evidence, repository.contains, resolveBasename)
-		if lookupErr != nil {
-			return fail(ArtifactAdmissionBindingMismatch, "frozen repository path lookup failed")
-		}
-		if outside {
-			detail := findingAdmissionDiagnostic("evidence_path_out_of_scope", "", offender, "unknown_or_malformed_repository_path")
-			return failFinding(ArtifactAdmissionOutOfScope, "reviewer evidence references a path outside the frozen repository",
-				detail, outOfScopeCitationCause(detail.Location))
-		}
-	}
+	// Evidence is free-form prose, not a citation: it is never adjudicated
+	// against the frozen changed-path manifest (#5624). A reviewer quoting the
+	// value under review -- "binds to 127.0.0.1:8000", "reverse_proxy
+	// api.example.test:8000" -- is describing the candidate, and the path:line
+	// grammar cannot tell a host:port from a file:line without refusing the
+	// sentence that names what the candidate actually does. The fields that do
+	// carry path semantics (finding.location and proof_refs) are still
+	// adjudicated below, because those claim the reviewer read a file.
+	// Issues #4256/#4266/#4308: inspection completeness is decided only by the
+	// typed inspection.status checked above (a missing or non-"completed" value
+	// is already refused), never by scanning evidence prose; honest completed
+	// reviews may legitimately quote "permission denied" or "could not be
+	// inspected" about files outside the manifest. The remaining defense
+	// against a false "completed" is that typed field plus the inspection
+	// coverage check of the frozen manifest paths.
 	for _, finding := range canonical.Findings {
 		if _, duplicate := seenFindingIDs[finding.ID]; duplicate {
 			return fail(ArtifactAdmissionAmbiguous, "reviewer result repeats a finding ID")
@@ -564,8 +522,8 @@ func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensR
 		}
 		if stringIndex(wantPaths, location.Path) < 0 {
 			// The same citation shape reaches a finding's own location, and
-			// resolving it in evidence and proofs but not here would refuse the
-			// exact artifact the rest of this admission just accepted.
+			// resolving it in proofs but not here would refuse the exact
+			// artifact the rest of this admission just accepted.
 			resolved, unique, resolveErr := resolveBasename(location.Path)
 			if resolveErr != nil {
 				return fail(ArtifactAdmissionBindingMismatch, "frozen repository path lookup failed")
@@ -579,14 +537,17 @@ func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensR
 			// claim no test can hold.
 		}
 		for _, proof := range finding.ProofRefs {
-			outside, offender, lookupErr := referenceOutsideRepository(proof, repository.contains, resolveBasename)
+			reason, offender, lookupErr := referenceRefusal(proof, repository.contains, resolveBasename, repository.containsSpaced)
 			if lookupErr != nil {
 				return fail(ArtifactAdmissionBindingMismatch, "frozen repository path lookup failed")
 			}
-			if outside {
-				detail := findingAdmissionDiagnostic("proof_path_out_of_scope", finding.ID, offender, "unknown_or_malformed_repository_path")
-				return failFinding(ArtifactAdmissionOutOfScope, "reviewer proof references a path outside the frozen repository",
-					detail, outOfScopeCitationCause(detail.Location))
+			if reason != "" {
+				detail := findingAdmissionDiagnostic("proof_path_out_of_scope", finding.ID, offender, reason)
+				message := "reviewer proof references a path outside the frozen repository"
+				if reason == artifactAmbiguousCitationReason {
+					message = "reviewer proof cites an unquoted path that can start at more than one word; quote the whole citation with its line number"
+				}
+				return failFinding(ArtifactAdmissionOutOfScope, message, detail, outOfScopeCitationCause(detail.Location, reason))
 			}
 		}
 		if !isSevereSeverity(finding.Severity) {
@@ -672,7 +633,7 @@ func AdmitArtifact(ctx context.Context, request ArtifactAdmissionRequest) (LensR
 			}
 		}
 		canonical.ResultHash = LensResultHash(canonical)
-		canonicalPayload, payloadErr := CanonicalReviewerResultPayload(request.EchoedSubjectHash, request.Inspection, canonical)
+		canonicalPayload, payloadErr := CanonicalReviewerResultPayload(request.CanonicalSubjectHash, request.Inspection, canonical)
 		if payloadErr != nil {
 			return fail(ArtifactAdmissionIncomplete, payloadErr.Error())
 		}
@@ -717,8 +678,10 @@ func CanonicalReviewerResultPayload(subjectHash string, inspection ArtifactInspe
 }
 
 // ExtractBoundedSingleJSONObject accepts transport prose around exactly one
-// unambiguous JSON object. Multiple objects, an unterminated object, or a
-// payload outside the caller's bound fail closed with a classified decision.
+// unambiguous JSON object. A leading tagged prose block may leave prose braces
+// open, but the bytes after that block must be one whole object. Multiple
+// objects, an unterminated object, or a payload outside the caller's bound
+// fail closed with a classified decision.
 func ExtractBoundedSingleJSONObject(payload []byte, limit int) ([]byte, ArtifactAdmissionDecision, error) {
 	if limit <= 0 || len(payload) == 0 || len(payload) > limit {
 		return nil, ArtifactAdmissionIncomplete, errors.New("reviewer payload is empty or exceeds the native bound")
@@ -775,6 +738,11 @@ func ExtractBoundedSingleJSONObject(payload []byte, limit int) ([]byte, Artifact
 			}
 		}
 	}
+	if depth != 0 && len(candidates) == 0 {
+		if result := objectAfterTaggedProse(payload, start); result != nil {
+			return bytes.Clone(result), ArtifactAdmissionCompleted, nil
+		}
+	}
 	if depth != 0 || len(candidates) == 0 {
 		return nil, ArtifactAdmissionIncomplete, fmt.Errorf("reviewer payload contains no complete JSON object: %s", census.describe(len(payload))) // refusal:by-design operator-knowledge: only the reviewer runtime can return one complete JSON object; the census names what it left open
 	}
@@ -783,6 +751,29 @@ func ExtractBoundedSingleJSONObject(payload []byte, limit int) ([]byte, Artifact
 	}
 	match := candidates[0]
 	return append([]byte(nil), bytes.TrimSpace(payload[match.start:match.end])...), ArtifactAdmissionCompleted, nil
+}
+
+// objectAfterTaggedProse handles #4873 without trying interior brace positions.
+// The unmatched opener must be inside the leading prose block; a malformed
+// JSON wrapper after that block must not lend its nested result to admission.
+func objectAfterTaggedProse(payload []byte, openBrace int) []byte {
+	trimmed := bytes.TrimLeft(payload, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return nil
+	}
+	tag, body, found := bytes.Cut(trimmed[1:], []byte(">"))
+	if !found || len(tag) == 0 || bytes.IndexFunc(tag, func(r rune) bool { return r < 'a' || r > 'z' }) >= 0 {
+		return nil
+	}
+	prose, tail, closed := bytes.Cut(body, []byte("</"+string(tag)+">"))
+	if !closed || openBrace >= len(payload)-len(body)+len(prose) {
+		return nil
+	}
+	result := bytes.TrimSpace(tail)
+	if len(result) != 0 && result[0] == '{' && json.Valid(result) {
+		return result
+	}
+	return nil
 }
 
 // jsonStructuralCensus counts the structural tokens ExtractBoundedSingleJSONObject
@@ -817,15 +808,17 @@ func pluralCount(count int, noun string) string {
 var artifactFindingID = regexp.MustCompile(`^R[1-4]-[A-Za-z0-9][A-Za-z0-9._-]*$`)
 var artifactAdmissionLocationSuffix = regexp.MustCompile(`^[A-Za-z0-9+,.-]*$`)
 
+const (
+	artifactReferenceOpenDelimiters  = "([{<"
+	artifactReferenceCloseDelimiters = ")]}>.,;!?"
+)
+
 type artifactReferenceToken struct {
 	value  string
+	start  int
 	quoted bool
 }
 
-// frozenRepositoryPathListingLimit bounds the one full path listing the
-// basename index needs. The frozen trees are a reviewed candidate, not an
-// arbitrary repository, and an unbounded listing here would be a way to make
-// admission allocate on a caller's schedule.
 type frozenRepositoryPathLookup struct {
 	ctx       context.Context
 	repo      string
@@ -892,86 +885,259 @@ func newFrozenRepositoryPathLookup(ctx context.Context, frozen FrozenCandidateCo
 }
 
 func (lookup *frozenRepositoryPathLookup) contains(logicalPath string) (bool, error) {
-	if known, ok := lookup.cache[logicalPath]; ok {
-		return known, nil
-	}
-	want := []byte(logicalPath + "\x00")
-	for _, tree := range lookup.trees {
-		output, err := runGitLimited(lookup.ctx, lookup.repo, lookup.isolation, nil, len(logicalPath)+len("160000 commit ")+64+2,
-			"ls-tree", "-z", "--full-tree", tree, "--", ":(literal)"+logicalPath)
-		if err != nil {
-			return false, err
-		}
-		if len(output) == 0 {
-			continue
-		}
-		header, path, found := bytes.Cut(output, []byte{'\t'})
-		fields := bytes.Split(header, []byte{' '})
-		if !found || !bytes.Equal(path, want) || len(fields) != 3 || !validGitTree(string(fields[2])) {
-			return false, errors.New("literal repository path lookup returned a non-exact result") // refusal:by-design world-action: contradictory Git plumbing output cannot establish immutable path authority
-		}
-		kind := string(fields[0]) + " " + string(fields[1])
-		if kind == "040000 tree" {
-			continue
-		}
-		if kind != "100644 blob" && kind != "100755 blob" && kind != "120000 blob" && kind != "160000 commit" {
-			return false, errors.New("literal repository path lookup returned an invalid file entry") // refusal:by-design world-action: contradictory Git mode and type cannot establish immutable path authority
-		}
-		lookup.cache[logicalPath] = true
-		return true, nil
-	}
-	lookup.cache[logicalPath] = false
-	return false, nil
+	err := lookup.resolve([]string{logicalPath})
+	return lookup.cache[logicalPath], err
 }
 
-// referenceOutsideRepository recognizes canonical path:positive-line tokens
+// resolve caches whether each literal path is a file in either frozen tree,
+// with one ls-tree per tree and argv batch. A path that is a directory prefix
+// of another waits for a later group: Git would list that directory's entries.
+func (lookup *frozenRepositoryPathLookup) resolve(paths []string) error {
+	var pending []string
+	for _, path := range paths {
+		if _, known := lookup.cache[path]; known || slices.Contains(pending, path) {
+			continue
+		}
+		// Never a tree entry, and Git on Windows aborts on it as absolute.
+		if hasVolumePrefix(path) {
+			lookup.cache[path] = false
+			continue
+		}
+		pending = append(pending, path)
+	}
+	for len(pending) > 0 {
+		var group, later []string
+		for _, path := range pending {
+			if slices.ContainsFunc(group, func(other string) bool {
+				return strings.HasPrefix(path, other+"/") || strings.HasPrefix(other, path+"/")
+			}) {
+				later = append(later, path)
+			} else {
+				group = append(group, path)
+			}
+		}
+		if err := lookup.resolveGroup(group); err != nil {
+			return err
+		}
+		pending = later
+	}
+	return nil
+}
+
+// hasVolumePrefix reports a Windows drive prefix: "C:/x", "C:x" or "C:".
+func hasVolumePrefix(path string) bool {
+	if len(path) < 2 || path[1] != ':' {
+		return false
+	}
+	return path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z'
+}
+
+func (lookup *frozenRepositoryPathLookup) resolveGroup(paths []string) error {
+	files := make(map[string]bool, len(paths))
+	for _, tree := range lookup.trees {
+		var unresolved []string
+		for _, path := range paths {
+			if !files[path] {
+				unresolved = append(unresolved, path)
+			}
+		}
+		fixed := []string{"ls-tree", "-z", "--full-tree", tree, "--"}
+		for _, batch := range batchLiteralPathspecs(unresolved, gitArgvPrefixLength(lookup.repo, fixed...)) {
+			limit := 0
+			for _, pathspec := range batch {
+				limit += len(pathspec) - len(literalPathspec("")) + len("160000 commit ") + 64 + 2
+			}
+			output, err := runGitLimited(lookup.ctx, lookup.repo, lookup.isolation, nil, limit, slices.Concat(fixed, batch)...)
+			if err != nil {
+				return err
+			}
+			for len(output) > 0 {
+				entry, rest, terminated := bytes.Cut(output, []byte{0})
+				header, path, found := bytes.Cut(entry, []byte{'\t'})
+				if !terminated || !found || !slices.Contains(batch, literalPathspec(string(path))) {
+					return errors.New("literal repository path lookup returned a non-exact result") // refusal:by-design world-action: contradictory Git plumbing output cannot establish immutable path authority
+				}
+				file, err := frozenRepositoryFileEntry(header)
+				if err != nil {
+					return err
+				}
+				files[string(path)] = file
+				output = rest
+			}
+		}
+	}
+	for _, path := range paths {
+		lookup.cache[path] = files[path]
+	}
+	return nil
+}
+
+func frozenRepositoryFileEntry(header []byte) (bool, error) {
+	fields := bytes.Split(header, []byte{' '})
+	if len(fields) != 3 || !validGitTree(string(fields[2])) {
+		return false, errors.New("literal repository path lookup returned a non-exact result") // refusal:by-design world-action: contradictory Git plumbing output cannot establish immutable path authority
+	}
+	switch string(fields[0]) + " " + string(fields[1]) {
+	case "040000 tree":
+		return false, nil
+	case "100644 blob", "100755 blob", "120000 blob", "160000 commit":
+		return true, nil
+	default:
+		return false, errors.New("literal repository path lookup returned an invalid file entry") // refusal:by-design world-action: contradictory Git mode and type cannot establish immutable path authority
+	}
+}
+
+// Bound the number of unquoted candidate starts checked per citation. Past
+// this span no longer start is tried: an unmatched citation falls back to its
+// own exact path, and a longer spaced path needs quotes.
+const artifactSpacedReferenceMaxStarts = 16
+
+// containsSpaced checks literal suffixes, never crossing a quote, a prior
+// citation, or non-space whitespace; before a match it joins words split only
+// by an unpaired apostrophe (John's). It does not enumerate either frozen tree:
+// every candidate start is resolved in one batched literal lookup first.
+func (lookup *frozenRepositoryPathLookup) containsSpaced(value string, preceding []artifactReferenceToken, token artifactReferenceToken) (bool, bool, error) {
+	var candidates []string
+	scanSpacedReference(value, preceding, token, func(path string) (bool, error) {
+		candidates = append(candidates, path)
+		return false, nil
+	})
+	if err := lookup.resolve(candidates); err != nil {
+		return false, false, err
+	}
+	return scanSpacedReference(value, preceding, token, lookup.contains)
+}
+
+func scanSpacedReference(value string, preceding []artifactReferenceToken, token artifactReferenceToken,
+	contains func(string) (bool, error)) (matched, ambiguous bool, err error) {
+	separator := artifactReferenceLineSeparator(strings.TrimRight(token.value, artifactReferenceCloseDelimiters))
+	if separator < 0 || strings.Contains(token.value, "://") {
+		return false, false, nil
+	}
+	end := token.start + separator
+	start := token.start
+	for i := len(preceding) - 1; i >= 0; i-- {
+		word := preceding[i]
+		gap := value[word.start+len(word.value) : start]
+		if gap == "" || strings.Trim(gap, " ") != "" && (gap != "'" || matched) {
+			break
+		}
+		start = word.start
+		if matched {
+			// A longer match cannot disambiguate a directory prefix from
+			// slash-bearing prose; both interpretations still need quotes.
+			if strings.ContainsAny(word.value, `/\`) && !strings.Contains(word.value, "://") {
+				return false, true, nil
+			}
+			continue
+		}
+		if len(preceding)-i > artifactSpacedReferenceMaxStarts || end-start > gitPathspecArgvBudget {
+			// Running out of starts proves nothing about ambiguity.
+			break
+		}
+		// A file name may itself start with an opening delimiter, so each
+		// leading delimiter is tried both kept and trimmed.
+		for path := value[start:end]; !matched && path != ""; path = path[1:] {
+			if _, err := normalizeLogicalPath(path); err == nil && strings.ContainsAny(path, "/.") {
+				if matched, err = contains(path); err != nil {
+					return false, false, err
+				}
+			}
+			if !strings.ContainsRune(artifactReferenceOpenDelimiters, rune(path[0])) {
+				break
+			}
+		}
+	}
+	return matched, false, nil
+}
+
+// artifactAmbiguousCitationReason tells the reviewer the cited file may well be
+// frozen: the citation is refused because its start is undecidable, and
+// quoting it is the correction.
+const artifactAmbiguousCitationReason = "ambiguous_unquoted_repository_path"
+
+// referenceRefusal recognizes canonical path:line and path:start-end tokens
 // and requires each one to exist in the immutable base/candidate repository
-// universe. Bare root names need a dot; extensionless root paths remain
+// universe. It adjudicates the fields that claim the reviewer read a file
+// (finding.location and proof_refs); free-form evidence prose never reaches it
+// (#5624). Bare root names need a dot; extensionless root paths remain
 // available through quoting. This keeps status:500 and digest/timestamp labels
 // out of the path grammar while rejecting malformed or unknown path claims.
 // The offender return names the first malformed or unknown token verbatim so
 // a rejection is diagnosable after the fact; detection semantics are
-// unchanged.
-func referenceOutsideRepository(value string, lookup func(string) (bool, error), resolveBasename func(string) (string, bool, error)) (outside bool, offender string, err error) {
-	for _, token := range artifactReferenceTokens(value) {
+// unchanged unless that token is the suffix of an exact spaced repository path.
+// It returns the refusal reason, so an ambiguous citation is not reported as
+// an unknown path; an empty reason means every citation resolved.
+func referenceRefusal(value string, lookup func(string) (bool, error), resolveBasename func(string) (string, bool, error),
+	lookupSpaced func(string, []artifactReferenceToken, artifactReferenceToken) (bool, bool, error)) (reason, offender string, err error) {
+	const unknown = "unknown_or_malformed_repository_path"
+	tokens := artifactReferenceTokens(value)
+	first, pathLikeSpan := 0, false
+	for i, token := range tokens {
 		path, malformed := artifactRepositoryPathReference(token)
 		if malformed {
-			return true, token.value, nil
+			return unknown, token.value, nil
+		}
+		// The last word can be extensionless, but the whole unquoted path
+		// still needs a dot or slash. Track this without rescanning prose.
+		pathLikeSpan = pathLikeSpan || strings.ContainsAny(token.value, "/.")
+		if !token.quoted && first < i && pathLikeSpan && lookupSpaced != nil {
+			// Check the whole path before accepting a shorter literal or
+			// basename. The last word alone may not even look like a path.
+			matched, ambiguous, err := lookupSpaced(value, tokens[first:i], token)
+			if err != nil {
+				return "", "", err
+			}
+			if ambiguous {
+				return artifactAmbiguousCitationReason, token.value, nil
+			}
+			if matched {
+				first, pathLikeSpan = i+1, false
+				continue
+			}
+		}
+		if token.quoted || path != "" {
+			first, pathLikeSpan = i+1, false
 		}
 		if path == "" {
 			continue
 		}
 		known, err := lookup(path)
 		if err != nil {
-			return false, "", err
+			return "", "", err
 		}
 		if known {
 			continue
 		}
-		// A literal miss is not yet proof the citation left the candidate: it
-		// may be a bare basename that exactly one candidate path answers.
+		// A literal miss may still resolve as a unique candidate basename.
 		resolved, unique, err := resolveBasename(path)
 		if err != nil {
-			return false, "", err
+			return "", "", err
 		}
-		if !unique {
-			return true, token.value, nil
+		if unique {
+			known, err = lookup(resolved)
+			if err != nil {
+				return "", "", err
+			}
+			if known {
+				continue
+			}
 		}
-		known, err = lookup(resolved)
-		if err != nil {
-			return false, "", err
-		}
-		if !known {
-			return true, token.value, nil
-		}
+		return unknown, token.value, nil
 	}
-	return false, "", nil
+	return "", "", nil
 }
 
 // outOfScopeCitationCause names the already-scrubbed offending citation in the
 // admission error chain. It receives the bounded safeAdmissionLocation output,
 // never the raw token, so an unsafe token degrades to the generic message.
-func outOfScopeCitationCause(safeToken string) error {
+func outOfScopeCitationCause(safeToken, reason string) error {
+	if reason == artifactAmbiguousCitationReason {
+		if safeToken == "" {
+			return errors.New("reviewer citation is ambiguous without quotes") // refusal:by-design world-action: an unquoted citation with spaces can start at more than one word; only a re-run lens that quotes the whole citation can continue
+		}
+		return fmt.Errorf("reviewer citation %q is ambiguous without quotes", safeToken) // refusal:by-design world-action: an unquoted citation with spaces can start at more than one word; only a re-run lens that quotes the whole citation can continue
+	}
 	if safeToken == "" {
 		return errors.New("reviewer citation names an unknown or malformed repository path") // refusal:by-design world-action: the reviewer's free text cited a path the frozen repository does not contain; only a re-run lens with corrected citations can continue
 	}
@@ -981,32 +1147,18 @@ func outOfScopeCitationCause(safeToken string) error {
 func artifactRepositoryPathReference(token artifactReferenceToken) (string, bool) {
 	value := token.value
 	if !token.quoted {
-		value = strings.TrimLeft(value, "([{<")
-		value = strings.TrimRight(value, ")]}>.,;!?")
+		value = strings.TrimLeft(value, artifactReferenceOpenDelimiters)
+		value = strings.TrimRight(value, artifactReferenceCloseDelimiters)
 	}
-	separator := strings.LastIndexByte(value, ':')
-	if separator <= 0 || separator == len(value)-1 {
-		return "", false
-	}
-	// A host:port literal (for example 127.0.0.1:8000) is evidence about a
-	// deployment endpoint, not a file path with a line number. Paths always
-	// contain a separator (/ or \).
-	host := value[:separator]
-	if !strings.Contains(host, "/") && strings.Trim(host, "0123456789.") == "" {
-		return "", false
-	}
-	line := value[separator+1:]
-	nonzero := false
-	for index := range line {
-		if line[index] < '0' || line[index] > '9' {
-			return "", false
-		}
-		nonzero = nonzero || line[index] != '0'
-	}
-	if !nonzero {
+	separator := artifactReferenceLineSeparator(value)
+	if separator < 0 {
 		return "", false
 	}
 	logicalPath := value[:separator]
+	// Numeric host:port literals are not file citations.
+	if !strings.Contains(logicalPath, "/") && strings.Trim(logicalPath, "0123456789.") == "" {
+		return "", false
+	}
 	if strings.Contains(logicalPath, "://") {
 		return "", false
 	}
@@ -1021,12 +1173,26 @@ func artifactRepositoryPathReference(token artifactReferenceToken) (string, bool
 	return canonical, false
 }
 
+// artifactReferenceLineSeparator locates the colon before a positive line or
+// an ascending line range, read by the finding.location grammar (#6450). A
+// line too large for an int still names a line, as it always did here.
+func artifactReferenceLineSeparator(value string) int {
+	separator := strings.LastIndexByte(value, ':')
+	if separator <= 0 || separator == len(value)-1 {
+		return -1
+	}
+	if _, _, reason := parseFindingLocationLines(value[separator+1:]); reason != "" && reason != FindingLocationLineOverflowsInteger {
+		return -1
+	}
+	return separator
+}
+
 func artifactReferenceTokens(value string) []artifactReferenceToken {
 	tokens := make([]artifactReferenceToken, 0)
 	start := -1
 	flush := func(end int) {
 		if start >= 0 && start < end {
-			tokens = append(tokens, artifactReferenceToken{value: value[start:end]})
+			tokens = append(tokens, artifactReferenceToken{value: value[start:end], start: start})
 		}
 		start = -1
 	}
@@ -1045,7 +1211,7 @@ func artifactReferenceTokens(value string) []artifactReferenceToken {
 			begin := index + size
 			end := begin + closing
 			if begin < end {
-				tokens = append(tokens, artifactReferenceToken{value: value[begin:end], quoted: true})
+				tokens = append(tokens, artifactReferenceToken{value: value[begin:end], start: begin, quoted: true})
 			}
 			index = end + size
 			continue

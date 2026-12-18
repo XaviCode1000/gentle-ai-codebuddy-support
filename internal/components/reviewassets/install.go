@@ -9,13 +9,13 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/assets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/agentguidance"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/filemerge"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/legacyassets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/mutationjournal"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/assets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/agentguidance"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/legacyassets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/mutationjournal"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
 // NativeAgentManifest is an explicit allowlist: never enumerate the embedded agents directory.
@@ -24,10 +24,11 @@ import (
 // development and ship only to runtimes in model.SupportsReceiptDrivenDevelopment.
 // Judgment Day and Kimi's main agent are not RDD and stay where they are.
 var NativeAgentManifest = map[model.AgentID][]string{
-	model.AgentClaudeCode: {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md", "review-readability.md", "review-refuter.md", "review-reliability.md", "review-resilience.md", "review-risk.md"},
-	model.AgentKiroIDE:    {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
-	model.AgentCursor:     {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
-	model.AgentKimi:       {"gentleman.yaml"},
+	model.AgentClaudeCode:  {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md", "review-readability.md", "review-refuter.md", "review-reliability.md", "review-resilience.md", "review-risk.md"},
+	model.AgentKiroIDE:     {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
+	model.AgentCursor:      {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
+	model.AgentAntigravity: {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
+	model.AgentKimi:        {"gentleman.yaml"},
 	// CodeBuddy receives Judgment Day and the receipt-driven review lenses,
 	// refuter, and validator: it advertises the review transport and captures
 	// in process, like Claude.
@@ -61,10 +62,11 @@ func NativeAgentFileNames(agent model.AgentID) []string {
 }
 
 type InstallOptions struct {
-	ClaudeModelAssignments    map[string]model.ClaudeModelAlias
-	ClaudePhaseAssignments    map[string]model.ClaudePhaseAssignment
-	KiroModelAssignments      map[string]model.KiroModelAlias
-	CodeGraphGuidanceMarkdown string
+	ClaudeModelAssignments      map[string]model.ClaudeModelAlias
+	ClaudePhaseAssignments      map[string]model.ClaudePhaseAssignment
+	KiroModelAssignments        map[string]model.KiroModelAlias
+	AntigravityModelAssignments map[string]model.AntigravityModelTier
+	CodeGraphGuidanceMarkdown   string
 }
 type InstallResult struct {
 	Changed bool
@@ -76,6 +78,9 @@ var engramToolPlaceholder = regexp.MustCompile(`\{\{ENGRAM_TOOL_PREFIX\}\}([A-Za
 
 type kiroModelResolver interface {
 	KiroModelID(model.KiroModelAlias) string
+}
+type antigravityModelResolver interface {
+	AntigravityModelID(model.AntigravityModelTier) string
 }
 type claudeModelResolver interface {
 	ClaudeModelID(model.ClaudeModelAlias) string
@@ -256,8 +261,12 @@ func renderNativeAgent(adapter agents.Adapter, name string, opts InstallOptions)
 		}
 		content = strings.ReplaceAll(content, "{{KIRO_MODEL}}", kmr.KiroModelID(alias))
 	}
+	if amr, ok := adapter.(antigravityModelResolver); ok {
+		// A missing role keeps agy's default: the agent inherits the session model.
+		content = strings.ReplaceAll(content, "{{ANTIGRAVITY_MODEL}}", amr.AntigravityModelID(opts.AntigravityModelAssignments[phase]))
+	}
 	if cmr, ok := adapter.(claudeModelResolver); ok {
-		assignment := resolveClaudeAssignment(opts.ClaudeModelAssignments, opts.ClaudePhaseAssignments, phase)
+		assignment := model.ResolveClaudeAssignment(opts.ClaudeModelAssignments, opts.ClaudePhaseAssignments, phase)
 		content = strings.ReplaceAll(content, "{{CLAUDE_MODEL}}", cmr.ClaudeModelID(assignment.Model))
 		effort := ""
 		if assignment.Effort != model.ClaudeEffortDefault && model.ClaudeEffortAllowedForModel(assignment.Model, assignment.Effort) {
@@ -319,25 +328,6 @@ func removeRetiredNativeAgent(journal *mutationjournal.Journal, dir, name string
 		return "", known, nil
 	}
 	return path, known, nil
-}
-
-func resolveClaudeAssignment(legacy map[string]model.ClaudeModelAlias, phases map[string]model.ClaudePhaseAssignment, phase string) model.ClaudePhaseAssignment {
-	merged := model.ClaudePhaseAssignmentsFromLegacy(model.ClaudeModelPresetBalanced())
-	for key, value := range model.ClaudePhaseAssignmentsFromLegacy(legacy) {
-		merged[key] = value
-	}
-	for key, value := range phases {
-		if value.Valid() {
-			merged[key] = value
-		}
-	}
-	if value, ok := merged[phase]; ok && value.Valid() {
-		return value
-	}
-	if value, ok := merged["default"]; ok && value.Valid() {
-		return value
-	}
-	return model.ClaudePhaseAssignment{Model: model.ClaudeModelSonnet}
 }
 
 func replaceJudgmentSection(content, body string) string {

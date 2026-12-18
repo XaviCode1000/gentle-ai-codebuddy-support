@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
 // Role is a compiled provider-contract role. Hosts receive only an opaque
@@ -26,15 +26,15 @@ const (
   "title": "Gentle AI reviewer result",
   "type": "object",
   "additionalProperties": false,
-  "required": ["subject_hash", "inspection", "findings", "evidence"],
+  "required": ["inspection", "findings", "evidence"],
   "properties": {
-    "subject_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "subject_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "Optional legacy echo; omit it from new reviewer output."},
     "inspection": {"type": "object", "additionalProperties": false, "required": ["status", "paths"], "allOf": [{"if": {"properties": {"status": {"const": "unavailable"}}, "required": ["status"]}, "then": {"required": ["reason"]}}], "properties": {"status": {"type": "string", "enum": ["completed", "unavailable"], "description": "\"completed\" asserts every changed_path_manifest path was actually inspected. \"unavailable\" asserts the candidate could not be inspected at all and requires a non-empty reason; this is the typed admission-completeness signal; evidence prose is not a substitute for it."}, "paths": {"type": "array", "description": "Complete unique unordered set of every changed_path_manifest.path when status is \"completed\"; empty when status is \"unavailable\".", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}, "reason": {"type": "string", "minLength": 1, "description": "Required and non-empty only when status is \"unavailable\": why the candidate could not be inspected."}}},
     "lens": {"type": "string", "description": "Optional selected lens binding. Omission canonicalizes to the selected subject lens.", "enum": ["risk", "resilience", "readability", "reliability", "review-risk", "review-resilience", "review-readability", "review-reliability"]},
     "findings": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["location", "severity", "claim", "proof_refs"], "allOf": [{"if": {"properties": {"severity": {"enum": ["BLOCKER", "CRITICAL"]}}, "required": ["severity"]}, "then": {"required": ["evidence_class", "causal_disposition"]}}], "properties": {"id": {"type": "string", "pattern": "^R[1-4]-[A-Za-z0-9][A-Za-z0-9._-]*$", "description": "Optional explicit ID; omit it to receive a native-assigned ID. When present it must carry the prefix bound to the selected lens, not the selection order: review-risk=R1-, review-readability=R2-, review-reliability=R3-, review-resilience=R4-."}, "lens": {"type": "string", "enum": ["risk", "resilience", "readability", "reliability", "review-risk", "review-resilience", "review-readability", "review-reliability"]}, "location": {"type": "string", "description": "One canonical repository-relative path:line or inclusive path:start-end span.", "pattern": "^.+:[1-9][0-9]*(?:-[1-9][0-9]*)?$"}, "severity": {"type": "string", "enum": ["BLOCKER", "CRITICAL", "WARNING", "SUGGESTION"]}, "claim": {"type": "string", "minLength": 1}, "proof_refs": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "\\S", "not": {"pattern": "^\\s*(?:[nN]/[aA]|[nN][aA]|[nN][oO][nN][eE]|[tT][oO][dD][oO]|[tT][bB][dD]|[pP][aA][sS][sS]|[pP][aA][sS][sS][eE][dD]|[sS][uU][cC][cC][eE][sS][sS]|[pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR])\\s*$"}}}, "evidence_class": {"type": "string", "enum": ["deterministic", "inferential", "insufficient"]}, "causal_disposition": {"type": "string", "enum": ["introduced", "behavior-activated", "worsened", "pre-existing", "base-only", "unknown"]}}}},
     "evidence": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "\\S", "not": {"pattern": "^\\s*(?:[nN]/[aA]|[nN][aA]|[nN][oO][nN][eE]|[tT][oO][dD][oO]|[tT][bB][dD]|[pP][aA][sS][sS]|[pP][aA][sS][sS][eE][dD]|[sS][uU][cC][cC][eE][sS][sS]|[pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR])\\s*$"}}}
   },
-  "examples": [{"subject_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "inspection": {"status": "completed", "paths": ["internal/example.go"]}, "findings": [], "evidence": ["reviewed the complete candidate scope"]}, {"subject_hash": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "inspection": {"status": "unavailable", "paths": [], "reason": "the immutable inspection command timed out before any path could be read"}, "findings": [], "evidence": ["inspection was unavailable; see inspection.reason"]}]
+  "examples": [{"inspection": {"status": "completed", "paths": ["internal/example.go"]}, "findings": [], "evidence": ["reviewed the complete candidate scope"]}, {"inspection": {"status": "unavailable", "paths": [], "reason": "the immutable inspection command timed out before any path could be read"}, "findings": [], "evidence": ["inspection was unavailable; see inspection.reason"]}]
 }`
 	RefuterResultSchema           = `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://gentle-ai.dev/schema/review/refuter/v1","title":"Gentle AI refuter result","type":"object","additionalProperties":false,"required":["refuter_request_hash","results"],"properties":{"refuter_request_hash":{"$ref":"#/$defs/sha256"},"results":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["finding_id","outcome","proof_refs"],"properties":{"finding_id":{"type":"string"},"outcome":{"type":"string","enum":["corroborated","refuted","inconclusive"]},"proof_refs":{"type":"array","minItems":1,"items":{"type":"string","pattern":"\\S"}}}}}},"$defs":{"sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}},"examples":[{"refuter_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","results":[]}]}`
 	TargetedValidatorResultSchema = `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://gentle-ai.dev/schema/review/validator/v1","title":"Gentle AI targeted validator result","type":"object","additionalProperties":false,"required":["targeted_validation_request_hash","correction_target_identity","original_criteria","correction_regression","follow_ups"],"properties":{"targeted_validation_request_hash":{"$ref":"#/$defs/sha256"},"correction_target_identity":{"$ref":"#/$defs/sha256"},"original_criteria":{"$ref":"#/$defs/check"},"correction_regression":{"$ref":"#/$defs/check"},"follow_ups":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["observation","proof_refs"],"properties":{"observation":{"type":"string"},"proof_refs":{"type":"array","minItems":1,"items":{"type":"string","pattern":"\\S"}}}}}},"allOf":[{"if":{"properties":{"correction_regression":{"type":"object","properties":{"passed":{"const":false}},"required":["passed"]}},"required":["correction_regression"]},"then":{"properties":{"correction_regression":{"type":"object","properties":{"regressions":{"minItems":1}},"required":["regressions"]}}}}],"$defs":{"sha256":{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"},"check":{"type":"object","additionalProperties":false,"required":["passed","evidence"],"properties":{"passed":{"type":"boolean","description":"true means the named check passed; false means the named check failed."},"evidence":{"type":"array","minItems":1,"items":{"type":"string"}},"regressions":{"type":"array","items":{"$ref":"#/$defs/regression"},"description":"Required with at least one entry when this is correction_regression and passed is false: one entry per observed regression, omitted or empty otherwise."},"inspection":{"$ref":"#/$defs/inspection"}},"allOf":[{"if":{"properties":{"inspection":{"type":"object","properties":{"status":{"const":"unavailable"}},"required":["status"]}},"required":["inspection"]},"then":{"properties":{"inspection":{"type":"object","required":["reason"]}}}}]},"inspection":{"type":"object","additionalProperties":false,"required":["status"],"properties":{"status":{"type":"string","enum":["completed","unavailable"],"description":"completed means this check's verdict came from actually reading the frozen candidate trees. unavailable means it did not, and this check produced no verdict."},"reason":{"type":"string","minLength":1,"description":"Required when status is unavailable: why the frozen candidate trees could not be read."}},"description":"Optional. Omit this field entirely when inspection completed normally -- every check that predates this field already assumed that default. Never infer unavailable from evidence wording; only this typed field marks a check inconclusive."},"regression":{"type":"object","additionalProperties":false,"required":["location","claim","proof_refs"],"properties":{"id":{"type":"string","description":"Optional explicit ID; omit it to receive a native-assigned ID."},"location":{"type":"string","description":"One canonical repository-relative path:line or inclusive path:start-end span.","pattern":"^.+:[1-9][0-9]*(?:-[1-9][0-9]*)?$"},"claim":{"type":"string","minLength":1},"proof_refs":{"type":"array","minItems":1,"items":{"type":"string","pattern":"\\S"}}}}},"examples":[{"targeted_validation_request_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","correction_target_identity":"sha256:1111111111111111111111111111111111111111111111111111111111111111","original_criteria":{"passed":true,"evidence":["acceptance test passed"]},"correction_regression":{"passed":true,"evidence":["regression test passed"]},"follow_ups":[]}]}`
@@ -43,10 +43,13 @@ const (
 // targetedValidatorPromptInstruction is the targeted validator's complete
 // briefing. Unlike a reviewing lens, this role may hold live tools on some
 // runtimes, so the briefing must say which immutable-inspection command exists
-// and where each of its arguments comes from. Withholding that recipe while
-// inviting an "I could not inspect it" answer is what produced #3380: one
-// runtime spent the lineage's single correction attempt on a non-observation
-// and another stranded its lineage with no verdict at all.
+// and where each of its arguments comes from. That runtime-conditional command
+// paragraph is supplied by TargetedValidatorInspectionInstruction, so a
+// runtime without tools is never offered a command it cannot run (issue
+// #6404). Withholding that recipe while inviting an "I could not inspect it"
+// answer is what produced #3380: one runtime spent the lineage's single
+// correction attempt on a non-observation and another stranded its lineage
+// with no verdict at all.
 //
 // It also tells the validator to report an unreachable candidate through the
 // typed check.inspection field, never through evidence wording (issue #4266):
@@ -73,23 +76,9 @@ const targetedValidatorPromptInstruction = "You are the read-only targeted fix v
 	"path carries its complete patch: authoritative corrected-candidate content read from the immutable trees, not " +
 	"a summary of them, so a verdict reached from it is a verified verdict. A non-lock generated path instead carries an " +
 	"immutable metadata summary marked `\"generated\": true` and `\"content_omitted\": true`. Its content hunks are " +
-	"not in this input, so the summary alone never verifies a claim about what those hunks say. " +
-	"When you can run commands, read those same immutable trees yourself with " +
-	"`gentle-ai review inspect-candidate --purpose targeted-validation " +
-	"--lineage <validation_request.lineage_id> " +
-	"--expected-revision <validation_request.expected_revision> " +
-	"--target <validation_request.correction_target_identity> " +
-	"--request-hash <validation_request.request_hash> " +
-	"--repository-context <repository_context> " +
-	"--operation <name-status|numstat|stat|patch|object>`. " +
-	"Every value comes from this input and nowhere else. " +
-	"Use it whenever a check turns on a generated path's omitted content, because that content reaches you no other way. " +
-	"`stat` and `patch` also take `--path-index <n>`, the zero-based index into `validation_request.correction_paths`; " +
-	"`object` takes that same `--path-index` plus `--side base|candidate`. Never pass `--lens` or `--order`. " +
-	"That command is the only sanctioned route to the frozen trees: never read the live worktree, index, or HEAD, " +
-	"and never reach the repository through any other command.\n\n" +
+	"not in this input, so the summary alone never verifies a claim about what those hunks say.\n\n" +
 	"Reporting that the candidate could not be inspected is a last resort, never a first response. " +
-	"It is admissible only after the supplied evidence, and that command where you can run it, have both failed to " +
+	"It is admissible only after the supplied evidence, and the inspection command where this runtime offers one, have both failed to " +
 	"answer. Never record an inconclusive inspection as a failed check: a failed check spends the correction budget " +
 	"on something you did not observe. When a check turns on a generated path's omitted content and you cannot run " +
 	"that command, that check carries no verdict: mark it unavailable rather than reading one out of the summary.\n\n" +
@@ -102,6 +91,7 @@ const targetedValidatorPromptInstruction = "You are the read-only targeted fix v
 	"Return exactly one JSON object with no prose. " +
 	"Validate your result against the supplied output schema. " +
 	"Echo targeted_validation_request_hash and correction_target_identity from the input. " +
+	"Copy `validation_request.request_hash` to `targeted_validation_request_hash` and `validation_request.correction_target_identity` to `correction_target_identity` verbatim; never copy the schema example hashes. " +
 	"Include original_criteria and correction_regression, each with a boolean passed and non-empty evidence. " +
 	"Set `original_criteria.passed` to true only when every original criterion is met in the corrected candidate; set it to false when any original criterion remains unmet. " +
 	"Set `correction_regression.passed` to true only when the correction caused no regression; set it to false when you observe a regression. " +
@@ -155,6 +145,34 @@ func RefuterProbeInstruction(agent model.AgentID) string {
 		"Go records \"" + RefuterProbeUnavailableNote(agent) + "\" in the proof_refs of every result."
 }
 
+// TargetedValidatorInspectionInstruction is the runtime-conditional inspection
+// paragraph appended to the targeted-validator prompt. It names the
+// inspect-candidate recipe only on a runtime that can run it. Every other
+// runtime, including an unknown identity, is told no command exists, so the
+// briefing never offers a command the runtime cannot execute (issue #6404).
+func TargetedValidatorInspectionInstruction(agent model.AgentID) string {
+	switch agent {
+	case model.AgentCodex, model.AgentOpenCode:
+		return "Inspection command. This runtime can run commands, so read those same immutable trees yourself with " +
+			"`gentle-ai review inspect-candidate --purpose targeted-validation " +
+			"--lineage <validation_request.lineage_id> " +
+			"--expected-revision <validation_request.expected_revision> " +
+			"--target <validation_request.correction_target_identity> " +
+			"--request-hash <validation_request.request_hash> " +
+			"--repository-context <repository_context> " +
+			"--operation <name-status|numstat|stat|patch|object>`. " +
+			"Every value comes from this input and nowhere else. " +
+			"Use it whenever a check turns on a generated path's omitted content, because that content reaches you no other way. " +
+			"`stat` and `patch` also take `--path-index <n>`, the zero-based index into `validation_request.correction_paths`; " +
+			"`object` takes that same `--path-index` plus `--side base|candidate`. Never pass `--lens` or `--order`. " +
+			"That command is the only sanctioned route to the frozen trees: never read the live worktree, index, or HEAD, " +
+			"and never reach the repository through any other command."
+	}
+	return "Inspection command unavailable. This runtime holds no tools, so no inspection command exists for you and you must run none. " +
+		"The supplied `evidence` is the only sanctioned route to the frozen trees: never read the live worktree, index, or HEAD, " +
+		"and never reach the repository through any other command."
+}
+
 // Contract is the sole role authority for schema serving, capability reporting,
 // storage routing, prompt instruction, and raw-output limits.
 type Contract struct {
@@ -179,7 +197,7 @@ var contracts = []Contract{
 		ID: string(RoleRefuter), Role: RoleRefuter, RequestSchemaID: "gentle-ai.review-provider-refuter-request/v1",
 		ResultSchemaID: "https://gentle-ai.dev/schema/review/refuter/v1", ResultSchema: []byte(RefuterResultSchema), StorageSlot: "transaction-refuter-batch",
 		RequiredCapabilities: []string{TransportCapability}, ResultLimit: 4 << 20,
-		PromptInstruction: "You are the detached read-only refuter for exactly ONE transaction-wide batch of deterministic and inferential severe claims. Return exactly one corroborated, refuted, or inconclusive outcome for every supplied claim. Add no findings, modify nothing, and return exactly one JSON object with no prose. Native Go alone applies the result to RDD authority.\n\n" +
+		PromptInstruction: "You are the detached read-only refuter for exactly ONE transaction-wide batch of deterministic and inferential severe claims. Return exactly one corroborated, refuted, or inconclusive outcome for every supplied claim. Add no findings, modify nothing, and return exactly one JSON object with no prose. Echo the input request_hash as refuter_request_hash. Native Go alone applies the result to RDD authority.\n\n" +
 			SeverityRules + " Refute a BLOCKER or CRITICAL claim that fails these conditions: it is not caused by this change, it is not reachable with realistic input, it demonstrates no observable harm, or these rules cap it at WARNING. " +
 			"Inconclusive is not a severity downgrade: it still opens a correction, so return it only when the supplied evidence cannot decide whether a claim meets these conditions.",
 	},

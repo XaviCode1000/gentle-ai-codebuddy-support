@@ -37,6 +37,24 @@ func userIdentity(path string) (string, error) {
 	return fmt.Sprintf("%d:%d:%d:%v", st.Dev, st.Ino, st.Uid, info.Mode()), nil
 }
 
+// userIdentityMatches compares a recorded dev:ino:uid:mode identity with the
+// freshly computed one. The leading device number is ignored: macOS reassigns
+// st_dev per mount, so it can change across reboots (issue #5918) while the
+// inode, uid and mode of an intact directory stay stable. A recorded identity
+// that does not carry the four fields is never silently portable; it only
+// matches through plain equality.
+func userIdentityMatches(recorded, current string) bool {
+	if recorded == current {
+		return true
+	}
+	recordedParts := strings.SplitN(recorded, ":", 4)
+	currentParts := strings.SplitN(current, ":", 4)
+	if len(recordedParts) != 4 || len(currentParts) != 4 {
+		return false
+	}
+	return strings.Join(recordedParts[1:], ":") == strings.Join(currentParts[1:], ":")
+}
+
 // This is a consent preimage, not a replacement for recoverable snapshots.
 // Inventory both trees twice at inspection; never follow an escaping symlink.
 // Every entry passes the darwin metadata guard as foreign, like the selected
@@ -79,17 +97,17 @@ func userTreeStamp(root string) (string, error) {
 			}
 			target, err := filepath.EvalSymlinks(path)
 			if err != nil || !strings.HasPrefix(target, root+"/") {
-				return errors.New("selection symlink escapes physical tree")
+				return fmt.Errorf("selection symlink escapes physical tree: path=%q", path)
 			}
 			content = link
 		case info.IsDir():
 			if info.Mode().Perm()&0022 != 0 {
-				return errors.New("selection directory is writable by others")
+				return fmt.Errorf("selection directory is writable by others: path=%q", path)
 			}
 		case info.Mode().IsRegular():
 			total += info.Size()
 			if info.Mode().Perm()&0022 != 0 || info.Size() > 32<<20 || total > 1024<<20 {
-				return errors.New("selection file permissions or byte bound")
+				return fmt.Errorf("selection file permissions or byte bound: path=%q", path)
 			}
 			fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 			if err != nil {
@@ -107,7 +125,7 @@ func userTreeStamp(root string) (string, error) {
 			}
 			content = fmt.Sprintf("%x", bytesHash.Sum(nil))
 		default:
-			return errors.New("selection contains nonregular object")
+			return fmt.Errorf("selection contains nonregular object: path=%q", path)
 		}
 		after, err := os.Lstat(path)
 		if err != nil {
@@ -266,7 +284,7 @@ func userSupervisorSHA(ctx context.Context, source string) (string, error) {
 		privateGroup := os.Getuid() != 0 && group == uint32(os.Getuid())
 		writable := st.Mode().Perm()&0002 != 0 || (st.Mode().Perm()&0020 != 0 && !privateGroup)
 		if (owner != 0 && owner != uint32(os.Getuid())) || (writable && !trustedTmp) {
-			return "", privateError("source", fmt.Errorf("supervisor ancestor refused: path=%q owner=%d mode=%#o", current, owner, st.Mode().Perm()))
+			return "", userSupervisorAncestorRefusal(current, owner, st.Mode().Perm())
 		}
 		if current == "/" {
 			break

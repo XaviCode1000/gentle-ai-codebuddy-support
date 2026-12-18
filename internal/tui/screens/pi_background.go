@@ -3,13 +3,13 @@ package screens
 import (
 	"strings"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/tui/styles"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/tui/styles"
 )
 
 // PiBackgroundOptions returns the choices shown when the Pi background
 // preference is otherwise unresolved in the interactive installer.
 func PiBackgroundOptions() []string {
-	return []string{"Enable managed background subagents", "Keep foreground"}
+	return []string{"Enable managed background subagents (recommended)", "Keep foreground"}
 }
 
 // RenderPiBackground renders the final Pi background execution choice before

@@ -6,13 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strings"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/reviewtransaction"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewtransaction"
 )
 
 const reviewIntendedUntrackedSelectionSchema = "gentle-ai.review-intended-untracked-selection/v1"
+const reviewIntendedUntrackedSelectionSchemaName = "intended-untracked-selection"
+const reviewBoundSelectionContractEnv = "GENTLE_AI_BOUND_SELECTION_CONTRACT"
+const reviewBoundSelectionContract = "gentle-ai.review-bound-selection/v1"
 
 // reviewIntendedUntrackedInventoryCommand is the runnable form of the STATUS
 // that publishes the canonical untracked inventory. `--next-transition` is
@@ -60,13 +65,40 @@ type reviewIntendedUntrackedSelection struct {
 	Intended          []string `json:"intended_untracked"`
 }
 
+var reviewIntendedUntrackedSelectionFields = []string{"schema", "untracked_scope", "expected_untracked_inventory", "intended_untracked"}
+
 func decodeReviewIntendedUntrackedSelection(raw string) (reviewSingleValueFlag, reviewRepeatedPathFlag, reviewSingleValueFlag, error) {
+	// Clients compose this answer from the collect arguments (issue #4370), so
+	// a field that does not belong is named rather than folded into "exact".
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &fields) == nil {
+		var unknown []string
+		for name := range fields {
+			if !slices.Contains(reviewIntendedUntrackedSelectionFields, name) {
+				unknown = append(unknown, name)
+			}
+		}
+		if len(unknown) > 0 {
+			slices.Sort(unknown)
+			return reviewSingleValueFlag{}, nil, reviewSingleValueFlag{}, fmt.Errorf("--intended-untracked-selection has unknown JSON fields: %s; it takes only %s; see 'gentle-ai review schema %s'", strings.Join(unknown, ", "), strings.Join(reviewIntendedUntrackedSelectionFields, ", "), reviewIntendedUntrackedSelectionSchemaName)
+		}
+	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var value reviewIntendedUntrackedSelection
 	if err := decoder.Decode(&value); err != nil || decoder.Decode(&struct{}{}) != io.EOF || value.Schema != reviewIntendedUntrackedSelectionSchema || value.Intended == nil {
 		// refusal:by-design operator-knowledge: only the caller can supply the exact provider-owned intended-untracked selection JSON.
 		return reviewSingleValueFlag{}, nil, reviewSingleValueFlag{}, errors.New("--intended-untracked-selection must be exact gentle-ai.review-intended-untracked-selection/v1 JSON")
+	}
+	var emptyFields []string
+	if value.UntrackedScope == "" {
+		emptyFields = append(emptyFields, "untracked_scope")
+	}
+	if value.ExpectedInventory == "" {
+		emptyFields = append(emptyFields, "expected_untracked_inventory")
+	}
+	if len(emptyFields) > 0 {
+		return reviewSingleValueFlag{}, nil, reviewSingleValueFlag{}, fmt.Errorf("--intended-untracked-selection requires non-empty JSON fields: %s; see 'gentle-ai review schema %s'", strings.Join(emptyFields, ", "), reviewIntendedUntrackedSelectionSchemaName)
 	}
 	return reviewSingleValueFlag{value: value.UntrackedScope, set: true}, reviewRepeatedPathFlag(value.Intended), reviewSingleValueFlag{value: value.ExpectedInventory, set: true}, nil
 }
@@ -139,14 +171,36 @@ func intendedUntrackedSelectionRequired(scope reviewIntendedUntrackedScope, inve
 	return fmt.Errorf("untracked files require an explicit declaration; run `%s` to obtain the canonical inventory, then rerun `%s` with --untracked-scope=exclude --expected-untracked-inventory=%s or --untracked-scope=select --intended-untracked=<repo-relative-path> --expected-untracked-inventory=%s", inventoryCommand, selectionCommand, scope.Digest, scope.Digest)
 }
 
-func reviewIntendedUntrackedCollection(status ReviewTargetStatusResult, scope reviewIntendedUntrackedScope, agent model.AgentID) ReviewNextTransition {
+func reviewIntendedUntrackedCollection(status ReviewTargetStatusResult, scope reviewIntendedUntrackedScope, agent model.AgentID, requestedLineage string) ReviewNextTransition {
 	paths, _ := json.Marshal(scope.Inventory)
 	input := ReviewTransitionInput{Name: "intended_untracked_selection", Schema: reviewIntendedUntrackedSelectionSchema, CaptureOperation: "external.select_intended_untracked", Arguments: append(reviewTargetArguments(status), ReviewTransitionArgument{Name: "eligible_paths_json", Value: string(paths)}, ReviewTransitionArgument{Name: "expected_untracked_inventory", Value: scope.Digest})}
+	// Keep the legacy descriptor for named runtimes; older Pi needs it to
+	// decode STATUS, but it cannot replay a bound selection with that tuple.
 	if agent != "" {
-		tokens := []string{"--contract=" + ReviewIntegrationContractV2, "--next-transition=true", "--agent=" + string(agent), "--projection=workspace", "--intended-untracked-selection=" + reviewSubmissionValuePlaceholder}
-		input.Submission = &ReviewTransitionSubmission{OperationToken: "status", ArgumentTokens: tokens, Value: &ReviewTransitionSubmissionValue{Slot: "intended_untracked_selection", Domain: "schema_bound_json", Schema: reviewIntendedUntrackedSelectionSchema, SubstitutionLocation: 4}}
+		tokens := []string{"--contract=" + ReviewIntegrationContractV2, "--next-transition=true", "--agent=" + string(agent)}
+		bound := status.Schema == ReviewIntegrationStatusSchemaV9 && requestedLineage != "" && status.Authority != nil && requestedLineage == status.Authority.LineageID
+		if bound && os.Getenv(reviewBoundSelectionContractEnv) == reviewBoundSelectionContract {
+			tokens = append(tokens, "--lineage="+requestedLineage)
+		}
+		tokens = append(tokens, reviewIntendedUntrackedSelectorTokens(status.Projection.Kind, status.Projection.BaseTree)...)
+		tokens = append(tokens, "--intended-untracked-selection="+reviewSubmissionValuePlaceholder)
+		input.Submission = &ReviewTransitionSubmission{OperationToken: "status", ArgumentTokens: tokens, Value: &ReviewTransitionSubmissionValue{Slot: "intended_untracked_selection", Domain: "schema_bound_json", Schema: reviewIntendedUntrackedSelectionSchema, SubstitutionLocation: len(tokens) - 1}}
 	}
 	return reviewCollectTransition("intended_untracked_selection_required", input)
+}
+
+// reviewIntendedUntrackedSelectorTokens names the target selector the
+// selected-STATUS submission replays. A base-diff or workspace-overlay STATUS
+// also inspects untracked files, so its submission must re-enter that same
+// target instead of a current-changes workspace one.
+func reviewIntendedUntrackedSelectorTokens(kind reviewtransaction.TargetKind, baseTree string) []string {
+	switch kind {
+	case reviewtransaction.TargetBaseDiff:
+		return []string{"--base-ref=" + baseTree, "--committed-only=true"}
+	case reviewtransaction.TargetBaseWorkspaceOverlay:
+		return []string{"--base-ref=" + baseTree, "--workspace-overlay=true"}
+	}
+	return []string{"--projection=workspace"}
 }
 
 // reviewUntrackedInventoryContainsSelection reports whether every frozen

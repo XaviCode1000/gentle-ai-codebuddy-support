@@ -1,8 +1,11 @@
 package reviewtransaction
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,13 +45,13 @@ func admittedArtifactFixture(t *testing.T) (ArtifactSubject, FrozenCandidateCont
 		Evidence: []string{"inspection: internal/a.go:7 and internal/b.go:1", "test: go test ./internal/reviewtransaction"},
 	}
 	request := ArtifactAdmissionRequest{
-		ExpectedSubject:   subject,
-		FrozenContext:     context,
-		EchoedSubjectHash: subject.SubjectHash,
-		Inspection:        ArtifactInspection{Status: ArtifactInspectionCompleted, Paths: []string{"internal/a.go", "internal/b.go"}},
-		Result:            result,
-		RawPayload:        []byte("review complete\n{\"subject_hash\":\"" + subject.SubjectHash + "\"}"),
-		CanonicalPayload:  []byte("{\"findings\":[],\"evidence\":[\"inspection\"]}\n"),
+		ExpectedSubject:      subject,
+		FrozenContext:        context,
+		CanonicalSubjectHash: subject.SubjectHash,
+		Inspection:           ArtifactInspection{Status: ArtifactInspectionCompleted, Paths: []string{"internal/a.go", "internal/b.go"}},
+		Result:               result,
+		RawPayload:           []byte("review complete\n{\"subject_hash\":\"" + subject.SubjectHash + "\"}"),
+		CanonicalPayload:     []byte("{\"findings\":[],\"evidence\":[\"inspection\"]}\n"),
 	}
 	return subject, context, request
 }
@@ -73,6 +76,26 @@ func TestExtractBoundedSingleJSONObject(t *testing.T) {
 	}
 }
 
+// The preserved #4873 report had a reasoning-tagged prefix with unmatched
+// braces, followed by a complete, subject-bound reviewer result.
+func TestExtractBoundedSingleJSONObjectAdmitsResultAfterReasoning(t *testing.T) {
+	result := `{"subject_hash":"sha256:` + strings.Repeat("2", 64) + `","inspection":{"status":"completed","paths":["internal/a.go"]},"findings":[],"evidence":["inspected the frozen candidate"]}`
+	payload := "<think>\nThe guarded block opens with `if err != nil {` in the diff.\n</think>\n" + result + "\n"
+	extracted, decision, err := ExtractBoundedSingleJSONObject([]byte(payload), 4096)
+	if err != nil || decision != ArtifactAdmissionCompleted || string(extracted) != result {
+		t.Fatalf("ExtractBoundedSingleJSONObject() = %q, %q, %v; want the complete trailing result", extracted, decision, err)
+	}
+}
+
+func TestExtractBoundedSingleJSONObjectDoesNotPromoteNestedResultAfterReasoning(t *testing.T) {
+	payload := "<think>\nThe guarded block opens with `if err != nil {` in the diff.\n</think>\n" + `{"wrapper":!,"result":{"findings":[],"evidence":[]}`
+	extracted, decision, err := ExtractBoundedSingleJSONObject([]byte(payload), 4096)
+	const want = "reviewer payload contains no complete JSON object: 3 objects opened, 1 closed; 2 arrays opened, 2 closed; scan ended at byte 128"
+	if extracted != nil || decision != ArtifactAdmissionIncomplete || err == nil || err.Error() != want {
+		t.Fatalf("ExtractBoundedSingleJSONObject() = %q, %q, %v; want incomplete with %q", extracted, decision, err, want)
+	}
+}
+
 func TestAdmitArtifactRequiresCompletedBoundInScopeInspection(t *testing.T) {
 	_, _, request := admittedArtifactFixture(t)
 	canonical, admission, err := AdmitArtifact(t.Context(), request)
@@ -92,8 +115,8 @@ func TestAdmitArtifactRequiresCompletedBoundInScopeInspection(t *testing.T) {
 		mutate   func(*ArtifactAdmissionRequest)
 		decision ArtifactAdmissionDecision
 	}{
-		{name: "legacy subject omitted", mutate: func(r *ArtifactAdmissionRequest) { r.EchoedSubjectHash = "" }, decision: ArtifactAdmissionIncomplete},
-		{name: "binding mismatch", mutate: func(r *ArtifactAdmissionRequest) { r.EchoedSubjectHash = "sha256:" + strings.Repeat("9", 64) }, decision: ArtifactAdmissionBindingMismatch},
+		{name: "canonical subject omitted", mutate: func(r *ArtifactAdmissionRequest) { r.CanonicalSubjectHash = "" }, decision: ArtifactAdmissionIncomplete},
+		{name: "binding mismatch", mutate: func(r *ArtifactAdmissionRequest) { r.CanonicalSubjectHash = "sha256:" + strings.Repeat("9", 64) }, decision: ArtifactAdmissionBindingMismatch},
 		{name: "inspection status unavailable", mutate: func(r *ArtifactAdmissionRequest) {
 			r.Inspection.Status = "unavailable"
 		}, decision: ArtifactAdmissionIncomplete},
@@ -105,11 +128,8 @@ func TestAdmitArtifactRequiresCompletedBoundInScopeInspection(t *testing.T) {
 		{name: "unknown repository proof", mutate: func(r *ArtifactAdmissionRequest) {
 			r.Result.Findings[0].ProofRefs = []string{"diff: missing/old.go:3"}
 		}, decision: ArtifactAdmissionOutOfScope},
-		{name: "unknown repository evidence", mutate: func(r *ArtifactAdmissionRequest) {
-			r.Result.Evidence = append(r.Result.Evidence, "diff: missing.go:42")
-		}, decision: ArtifactAdmissionOutOfScope},
-		{name: "directory repository evidence does not recurse", mutate: func(r *ArtifactAdmissionRequest) {
-			r.Result.Evidence = append(r.Result.Evidence, "directory: `internal:1`")
+		{name: "directory repository proof does not recurse", mutate: func(r *ArtifactAdmissionRequest) {
+			r.Result.Findings[0].ProofRefs = []string{"directory: `internal:1`"}
 		}, decision: ArtifactAdmissionOutOfScope},
 		{name: "non-canonical repository proof", mutate: func(r *ArtifactAdmissionRequest) {
 			r.Result.Findings[0].ProofRefs = []string{"diff: ./secret.go:42"}
@@ -137,12 +157,8 @@ func TestAdmitArtifactRequiresCompletedBoundInScopeInspection(t *testing.T) {
 // read/access-failure phrase family evidenceReportsUnavailableInspection
 // recognizes must not flip a completed inspection to incomplete, and a
 // genuinely incomplete typed status must still refuse regardless of what the
-// evidence text says. A narrow defense-in-depth backstop still catches
-// evidence squarely inside that phrase family even when the typed status
-// claims "completed" (finding R4-false-completion-backstop-removed): Status
-// is produced by a non-deterministic model, so a reviewer that could not
-// read the candidate but leaves Status at "completed" while its evidence
-// names a read/access failure must still be caught.
+// evidence text says. Issue #4308 removed the former evidence-phrase backstop:
+// the typed status is the only admission-incomplete signal for reviewers.
 func TestAdmitArtifactIgnoresFreeTextInspectionClaims(t *testing.T) {
 	t.Run("unavailable wording outside the phrase family with completed status is admitted", func(t *testing.T) {
 		_, _, request := admittedArtifactFixture(t)
@@ -165,17 +181,30 @@ func TestAdmitArtifactIgnoresFreeTextInspectionClaims(t *testing.T) {
 		}
 	})
 
-	t.Run("read/access-failure evidence with completed status is refused by the backstop", func(t *testing.T) {
-		_, _, request := admittedArtifactFixture(t)
-		request.Result.Evidence = []string{"inspection blocked: read " + "access " + "denied for the candidate diff"}
-		_, admission, err := AdmitArtifact(t.Context(), request)
-		if err == nil || admission.Decision != ArtifactAdmissionIncomplete {
-			t.Fatalf("AdmitArtifact() decision = %q, error = %v; want %q", admission.Decision, err, ArtifactAdmissionIncomplete)
+	t.Run("read/access-failure wording with completed status is admitted (#4308)", func(t *testing.T) {
+		for _, evidence := range []string{
+			"base files could not be inspected under the review scope",
+			"the revoked role now gets permission denied",
+			"access denied for anon",
+			"inspection blocked: read access denied for the candidate diff",
+		} {
+			_, _, request := admittedArtifactFixture(t)
+			request.Result.Evidence = []string{evidence}
+			_, admission, err := AdmitArtifact(t.Context(), request)
+			if err != nil || admission.Decision != ArtifactAdmissionCompleted {
+				t.Fatalf("evidence %q: decision = %q, error = %v; want %q", evidence, admission.Decision, err, ArtifactAdmissionCompleted)
+			}
 		}
-		if !strings.Contains(admission.Diagnostic, "could not be "+"inspected") ||
-			!strings.Contains(admission.Diagnostic, "inspection.status: \"unavailable\"") ||
-			!strings.Contains(admission.Diagnostic, "gentle-ai review capture-result") {
-			t.Fatalf("backstop diagnostic = %q", admission.Diagnostic)
+	})
+
+	t.Run("typed unavailable status with read-failure wording is still incomplete", func(t *testing.T) {
+		_, _, request := admittedArtifactFixture(t)
+		request.Inspection.Status = ArtifactInspectionUnavailable
+		request.Inspection.Reason = "frozen trees unreadable"
+		request.Result.Evidence = []string{"access denied for anon"}
+		_, admission, err := AdmitArtifact(t.Context(), request)
+		if err == nil || admission.Decision != ArtifactAdmissionIncomplete || !strings.Contains(admission.Diagnostic, "frozen trees unreadable") {
+			t.Fatalf("AdmitArtifact() decision = %q, diagnostic = %q, error = %v; want incomplete with reason", admission.Decision, admission.Diagnostic, err)
 		}
 	})
 }
@@ -242,7 +271,7 @@ func legacyAdmittedArtifactFixture(t *testing.T) ArtifactAdmissionRequest {
 		t.Fatal(err)
 	}
 	request.ExpectedSubject, request.FrozenContext = subject, frozen
-	request.EchoedSubjectHash = subject.SubjectHash
+	request.CanonicalSubjectHash = subject.SubjectHash
 	return request
 }
 
@@ -313,6 +342,7 @@ func TestAdmitArtifactAllowsSupportingProofOutsideChangedManifest(t *testing.T) 
 	}
 	request.Inspection.Paths = []string{"internal/a.go", "internal/b.go"}
 	request.Result.Evidence = []string{"live-only proof: live-only.go:1"}
+	request.Result.Findings[0].ProofRefs = []string{"live-only.go:1"}
 	if _, rejected, err := AdmitArtifact(t.Context(), request); err == nil || rejected.Decision != ArtifactAdmissionOutOfScope {
 		t.Fatalf("live-worktree-only proof was admitted: decision=%q error=%v", rejected.Decision, err)
 	}
@@ -592,9 +622,7 @@ func TestFindingAdmissionDiagnosticRequiresCompatibleLocation(t *testing.T) {
 		{"candidate range", "candidate_causality_unproven", "internal/a.go:7-9", "line_not_changed_by_candidate", true},
 		{"invalid valid line", "invalid_finding_location", "internal/a.go:7", "line_suffix_not_integer", false},
 		{"invalid reason mismatch", "invalid_finding_location", "internal/a.go:7-9", "line_must_be_positive", false},
-		{"evidence unknown path", "evidence_path_out_of_scope", "bogus.go:7", "unknown_or_malformed_repository_path", true},
 		{"proof unknown path", "proof_path_out_of_scope", "bogus.go:7", "unknown_or_malformed_repository_path", true},
-		{"evidence reason mismatch", "evidence_path_out_of_scope", "bogus.go:7", "line_not_changed_by_candidate", false},
 		{"proof malformed shape", "proof_path_out_of_scope", "/home/private/leak.go:5", "unknown_or_malformed_repository_path", false},
 	}
 	for _, tt := range tests {
@@ -608,33 +636,13 @@ func TestFindingAdmissionDiagnosticRequiresCompatibleLocation(t *testing.T) {
 }
 
 // TestAdmitArtifactNamesOutOfScopeCitationToken is the RED-first proof for the
-// undiagnosable out_of_scope rejection: a free-text evidence or proof_refs
-// token shaped like path:line that names an unknown or malformed repository
-// path rejected the entire reviewer result without naming the offending
-// token, so the incident could not be diagnosed after the fact.
+// undiagnosable out_of_scope rejection: a proof_refs token shaped like
+// path:line that names an unknown or malformed repository path rejected the
+// entire reviewer result without naming the offending token, so the incident
+// could not be diagnosed after the fact. Evidence prose carries no such token
+// any more: it is admitted as written (see
+// TestAdmitArtifactAdmitsFreeFormEvidenceSocketAddresses).
 func TestAdmitArtifactNamesOutOfScopeCitationToken(t *testing.T) {
-	t.Run("evidence rejection names the offending token", func(t *testing.T) {
-		_, _, request := admittedArtifactFixture(t)
-		request.Result.Evidence = append(request.Result.Evidence, "helper moved: bogus.go:7")
-		_, admission, err := AdmitArtifact(t.Context(), request)
-		wantMessage := "reviewer evidence references a path outside the frozen repository"
-		if err == nil || admission.Decision != ArtifactAdmissionOutOfScope || admission.Diagnostic != wantMessage {
-			t.Fatalf("AdmitArtifact() = %q, %q, %v; want out-of-scope %q", admission.Decision, admission.Diagnostic, err, wantMessage)
-		}
-		var admissionErr *ArtifactAdmissionError
-		if !errors.As(err, &admissionErr) || admissionErr.Diagnostic == nil {
-			t.Fatalf("evidence rejection carries no structured diagnostic: %v", err)
-		}
-		if admissionErr.Diagnostic.Code != "evidence_path_out_of_scope" ||
-			admissionErr.Diagnostic.FindingID != "" ||
-			admissionErr.Diagnostic.Location != "bogus.go:7" ||
-			admissionErr.Diagnostic.Reason != "unknown_or_malformed_repository_path" {
-			t.Fatalf("evidence diagnostic = %#v", admissionErr.Diagnostic)
-		}
-		if !strings.Contains(err.Error(), "bogus.go:7") {
-			t.Fatalf("error surface does not name the offending token: %v", err)
-		}
-	})
 	t.Run("proof rejection names the offending token and finding", func(t *testing.T) {
 		_, _, request := admittedArtifactFixture(t)
 		request.Result.Findings[0].ProofRefs = []string{"diff: bogus.go:7"}
@@ -659,39 +667,124 @@ func TestAdmitArtifactNamesOutOfScopeCitationToken(t *testing.T) {
 	})
 	t.Run("unsafe offending token stays out of the error surface", func(t *testing.T) {
 		_, _, request := admittedArtifactFixture(t)
-		request.Result.Evidence = append(request.Result.Evidence, "read /home/private/leak.go:5")
+		request.Result.Findings[0].ProofRefs = []string{"diff: /home/private/leak.go:5"}
 		_, _, err := AdmitArtifact(t.Context(), request)
 		var admissionErr *ArtifactAdmissionError
 		if !errors.As(err, &admissionErr) || admissionErr.Diagnostic == nil ||
-			admissionErr.Diagnostic.Code != "evidence_path_out_of_scope" ||
+			admissionErr.Diagnostic.Code != "proof_path_out_of_scope" ||
 			admissionErr.Diagnostic.Location != "" || strings.Contains(err.Error(), "/home/private/leak.go") {
-			t.Fatalf("unsafe token escaped the structured diagnostic: %#v, %v", admissionErr.Diagnostic, err)
+			t.Fatalf("unsafe token escaped the structured diagnostic: %v", err)
 		}
 	})
 }
 
-// TestAdmitArtifactOmittedSubjectDiagnosticNamesContinuation pins the
-// discoverability contract for the community-reported dead end (PR #1801): a
-// rejected admission never consumes the lens slot, so the incomplete
-// diagnostic must tell the operator that the lens can be re-run and captured
-// again with the required top-level subject_hash and inspection envelope. The
-// machine-readable decision stays "incomplete"; only the prose is extended.
-func TestAdmitArtifactOmittedSubjectDiagnosticNamesContinuation(t *testing.T) {
-	_, _, request := admittedArtifactFixture(t)
-	request.EchoedSubjectHash = ""
-	_, admission, err := AdmitArtifact(t.Context(), request)
-	if err == nil || admission.Decision != ArtifactAdmissionIncomplete {
-		t.Fatalf("AdmitArtifact() decision = %q, error = %v; want incomplete", admission.Decision, err)
-	}
-	for _, want := range []string{
-		"omitted the provider-owned artifact subject",
-		"subject_hash",
-		"inspection",
-		"re-run",
+// TestAdmitArtifactChecksLineRangeProofCitations is the RED-first proof for
+// #6450: a proof_refs citation with a line range (path:N-M) was not recognized
+// as a citation, so it was admitted as prose even when the path was not
+// frozen. A range now names a path through the same grammar as
+// finding.location, and the path alone is still what admission checks: a line
+// past the end of a frozen file is admitted exactly as before.
+func TestAdmitArtifactChecksLineRangeProofCitations(t *testing.T) {
+	// internal/a.go holds three lines in both frozen trees.
+	for _, tt := range []struct {
+		name    string
+		proof   string
+		refused bool
+		// location is the citation the refusal names; a token the location
+		// grammar cannot parse is scrubbed from the diagnostic, as before.
+		location string
+	}{
+		{name: "unknown path with a line range", proof: "see missing.go:12-20", refused: true, location: "missing.go:12-20"},
+		{name: "unknown nested path with a line range", proof: "see internal/missing.go:448-452", refused: true, location: "internal/missing.go:448-452"},
+		{name: "frozen path with a line range", proof: "see internal/a.go:1-3"},
+		{name: "frozen path with a range past the file end", proof: "see internal/a.go:2-9"},
+		{name: "frozen path with a single line", proof: "see internal/a.go:1"},
+		{name: "frozen path with a line past the file end", proof: "see internal/a.go:7"},
+		{name: "unknown path with a single line", proof: "see missing.go:12", refused: true, location: "missing.go:12"},
+		{name: "unknown path with a line past int range", proof: "see missing.go:99999999999999999999", refused: true},
 	} {
-		if !strings.Contains(admission.Diagnostic, want) {
-			t.Fatalf("incomplete diagnostic %q does not name %q", admission.Diagnostic, want)
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, request := admittedArtifactFixture(t)
+			request.Result.Findings[0].ProofRefs = []string{tt.proof}
+			canonical, admission, err := AdmitArtifact(t.Context(), request)
+			if !tt.refused {
+				if err != nil || admission.Decision != ArtifactAdmissionCompleted {
+					t.Fatalf("AdmitArtifact(%q) = %q, %v; want completed", tt.proof, admission.Decision, err)
+				}
+				if !slices.Equal(canonical.Findings[0].ProofRefs, []string{tt.proof}) {
+					t.Fatalf("admitted proof %q was not preserved: %#v", tt.proof, canonical.Findings[0].ProofRefs)
+				}
+				return
+			}
+			var admissionErr *ArtifactAdmissionError
+			if err == nil || admission.Decision != ArtifactAdmissionOutOfScope ||
+				!errors.As(err, &admissionErr) || admissionErr.Diagnostic == nil ||
+				admissionErr.Diagnostic.Code != "proof_path_out_of_scope" ||
+				admissionErr.Diagnostic.Location != tt.location ||
+				admissionErr.Diagnostic.Reason != "unknown_or_malformed_repository_path" {
+				t.Fatalf("AdmitArtifact(%q) = %q, %#v, %v; want proof_path_out_of_scope naming %q",
+					tt.proof, admission.Decision, admissionErr, err, tt.location)
+			}
+		})
+	}
+}
+
+// TestAdmitArtifactAdmitsFreeFormEvidenceSocketAddresses is the RED-first proof
+// for issue #5624: a reviewer's evidence prose may quote the host:port literal
+// it is reviewing ("bind = 127.0.0.1:8000"). Admission path-adjudicated that
+// sentence -- it read the dotted host as a repository path with a line number --
+// and refused the whole artifact with evidence_path_out_of_scope, so a review of
+// any service or deployment config whose value is a socket address could never
+// be captured: the reviewer was structurally unable to describe the candidate,
+// and every retry reproduced the identical refusal.
+//
+// Free-form evidence is prose, not a citation. Only the fields that carry path
+// semantics (finding.location, proof_refs) are adjudicated against the frozen
+// changed-path manifest, because only those claim the reviewer read a file.
+func TestAdmitArtifactAdmitsFreeFormEvidenceSocketAddresses(t *testing.T) {
+	tests := []struct {
+		name     string
+		evidence string
+	}{
+		{"ipv4 host and port", "No BLOCKER or CRITICAL finding: the new gunicorn.conf.py binds to 127.0.0.1:8000 only"},
+		{"dotted host and port", "deploy/Caddyfile keeps reverse_proxy api.example.test:8000 behind the new middleware"},
+		{"bracketed ipv6 host and port", "the systemd unit still passes --bind [::1]:8000"},
+		{"path-shaped prose naming no candidate file", "helper moved: bogus.go:7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, request := admittedArtifactFixture(t)
+			request.Result.Evidence = append(request.Result.Evidence, tt.evidence)
+			_, admission, err := AdmitArtifact(t.Context(), request)
+			if err != nil || admission.Decision != ArtifactAdmissionCompleted {
+				t.Fatalf("AdmitArtifact() = %q, %v; want completed for free-form evidence %q", admission.Decision, err, tt.evidence)
+			}
+		})
+	}
+	// The path-semantic fields keep the guard: the same token shape in a proof
+	// citation is a claim that must resolve inside the frozen candidate.
+	t.Run("proof citations are still adjudicated", func(t *testing.T) {
+		_, _, request := admittedArtifactFixture(t)
+		request.Result.Findings[0].ProofRefs = []string{"diff: bogus.go:7"}
+		_, admission, err := AdmitArtifact(t.Context(), request)
+		var admissionErr *ArtifactAdmissionError
+		if err == nil || admission.Decision != ArtifactAdmissionOutOfScope ||
+			!errors.As(err, &admissionErr) || admissionErr.Diagnostic == nil ||
+			admissionErr.Diagnostic.Code != "proof_path_out_of_scope" {
+			t.Fatalf("AdmitArtifact() = %q, %v; want proof_path_out_of_scope", admission.Decision, err)
 		}
+	})
+}
+
+// Readback supplies the stored canonical result's subject; it must not
+// accept a canonical result that lacks that provider-owned field.
+func TestAdmitArtifactRefusesOmittedCanonicalSubject(t *testing.T) {
+	_, _, request := admittedArtifactFixture(t)
+	request.CanonicalSubjectHash = ""
+	_, admission, err := AdmitArtifact(t.Context(), request)
+	if err == nil || admission.Decision != ArtifactAdmissionIncomplete ||
+		admission.Diagnostic != "canonical reviewer result omitted the provider-owned artifact subject" {
+		t.Fatalf("AdmitArtifact() = %#v, %v; want incomplete canonical result", admission, err)
 	}
 }
 
@@ -736,12 +829,96 @@ func TestReferenceOutsideRepositoryRecognizesOnlyCanonicalRepositoryPaths(t *tes
 			// No basename resolution in this unit: it pins the literal token
 			// grammar on its own, so a citation that misses stays outside.
 			noBasename := func(string) (string, bool, error) { return "", false, nil }
-			got, _, err := referenceOutsideRepository(tt.value, lookup, noBasename)
+			got, _, err := referenceOutsideRepository(tt.value, lookup, noBasename, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got != tt.outside {
 				t.Fatalf("referenceOutsideRepository(%q) = %v, want %v", tt.value, got, tt.outside)
+			}
+		})
+	}
+}
+
+func TestAmbiguousCitationRefusalCause(t *testing.T) {
+	for token, want := range map[string]string{
+		"tip.md:1": `reviewer citation "tip.md:1" is ambiguous without quotes`,
+		"":         "reviewer citation is ambiguous without quotes",
+	} {
+		if got := outOfScopeCitationCause(token, artifactAmbiguousCitationReason).Error(); got != want {
+			t.Errorf("cause for token %q = %q, want %q", token, got, want)
+		}
+	}
+}
+
+func TestReferenceOutsideRepositoryOrdinaryCitationNeedsNoInventory(t *testing.T) {
+	_, frozen, _ := admittedArtifactFixture(t)
+	repository, cleanup, err := newFrozenRepositoryPathLookup(t.Context(), frozen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	original := gitCommandContext
+	t.Cleanup(func() { gitCommandContext = original })
+	gitCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if slices.Contains(args, "ls-tree") && slices.Contains(args, "-r") {
+			t.Fatalf("ordinary citation requested a recursive tree inventory: %q", args)
+		}
+		return original(ctx, name, args...)
+	}
+	outside, offender, err := referenceOutsideRepository("see internal/a.go:1", repository.contains,
+		candidateBasenameResolver(frozen.ChangedPathManifest), repository.containsSpaced)
+	if outside || offender != "" || err != nil {
+		t.Fatalf("ordinary frozen citation: outside=%v, offender=%q, err=%v", outside, offender, err)
+	}
+}
+
+func TestReferenceOutsideRepositoryBoundsSpacedLookup(t *testing.T) {
+	repository := frozenRepositoryPathLookup{cache: map[string]bool{"a.go": true}}
+	noBasename := func(string) (string, bool, error) { return "", false, nil }
+	prose := strings.Repeat("word ", artifactSpacedReferenceMaxStarts+1)
+	outside, offender, err := referenceOutsideRepository(prose+"a.go:1", repository.contains, noBasename, repository.containsSpaced)
+	// Exhausting the bounded starts is not ambiguity: the exact citation the
+	// baseline admitted must still resolve, with no lookup past the bound.
+	if outside || offender != "" || err != nil || len(repository.cache) != artifactSpacedReferenceMaxStarts+1 {
+		t.Fatalf("exact citation past lookup limit: outside=%v, offender=%q, lookups=%d, err=%v", outside, offender, len(repository.cache)-1, err)
+	}
+	outside, offender, err = referenceOutsideRepository(prose+"missing.go:1", repository.contains, noBasename, repository.containsSpaced)
+	if !outside || offender != "missing.go:1" || err != nil {
+		t.Fatalf("unknown citation past lookup limit: outside=%v, offender=%q, err=%v", outside, offender, err)
+	}
+	outside, offender, err = referenceOutsideRepository(prose+"`a.go:1`", repository.contains, noBasename, repository.containsSpaced)
+	if outside || offender != "" || err != nil {
+		t.Fatalf("quoted citation: outside=%v, offender=%q, err=%v", outside, offender, err)
+	}
+}
+
+func TestReferenceOutsideRepositoryRecognizesWholeSpacedPath(t *testing.T) {
+	for _, tt := range []struct{ name, whole, frozenTail string }{
+		{"extensionless nested file", "plans/Build Notes", ""},
+		{"tail also names a frozen file", "plans/release tip.md", "tip.md"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The only possible spaced match is the whole frozen path. A
+			// successful tail lookup is not evidence that it was recognized.
+			repository := frozenRepositoryPathLookup{
+				cache: map[string]bool{tt.whole: true},
+			}
+			var literalLookups []string
+			lookup := func(path string) (bool, error) {
+				literalLookups = append(literalLookups, path)
+				return path == tt.frozenTail, nil
+			}
+			noBasename := func(string) (string, bool, error) { return "", false, nil }
+			matchedWhole := false
+			lookupSpaced := func(value string, preceding []artifactReferenceToken, token artifactReferenceToken) (bool, bool, error) {
+				known, ambiguous, err := repository.containsSpaced(value, preceding, token)
+				matchedWhole = known
+				return known, ambiguous, err
+			}
+			outside, offender, err := referenceOutsideRepository("see "+tt.whole+":1", lookup, noBasename, lookupSpaced)
+			if err != nil || outside || offender != "" || !matchedWhole || len(literalLookups) != 0 {
+				t.Fatalf("proof %q: whole match=%v, literal lookups=%q, outside=%v, offender=%q, err=%v", tt.whole, matchedWhole, literalLookups, outside, offender, err)
 			}
 		})
 	}
@@ -787,10 +964,10 @@ func TestAdmitArtifactResolvesUnambiguousBasenameCitations(t *testing.T) {
 	}
 	newRequest := func(evidence string) ArtifactAdmissionRequest {
 		return ArtifactAdmissionRequest{
-			ExpectedSubject:   subject,
-			FrozenContext:     frozen,
-			EchoedSubjectHash: subject.SubjectHash,
-			Inspection:        ArtifactInspection{Status: ArtifactInspectionCompleted, Paths: []string{"internal/a.go", "internal/deep/dup.go", "other/dup.go"}},
+			ExpectedSubject:      subject,
+			FrozenContext:        frozen,
+			CanonicalSubjectHash: subject.SubjectHash,
+			Inspection:           ArtifactInspection{Status: ArtifactInspectionCompleted, Paths: []string{"internal/a.go", "internal/deep/dup.go", "other/dup.go"}},
 			Result: LensResult{
 				Lens:     LensReliability,
 				Findings: []Finding{},
@@ -801,19 +978,7 @@ func TestAdmitArtifactResolvesUnambiguousBasenameCitations(t *testing.T) {
 		}
 	}
 
-	t.Run("unambiguous basename is the candidate path it names", func(t *testing.T) {
-		_, admission, err := AdmitArtifact(t.Context(), newRequest("inspection: a.go:3"))
-		if err != nil || admission.Decision != ArtifactAdmissionCompleted {
-			t.Fatalf("basename citation admission = %q, %v; want completed", admission.Decision, err)
-		}
-	})
-	t.Run("ambiguous basename stays out of scope", func(t *testing.T) {
-		_, admission, err := AdmitArtifact(t.Context(), newRequest("inspection: dup.go:1"))
-		if err == nil || admission.Decision != ArtifactAdmissionOutOfScope {
-			t.Fatalf("ambiguous basename admission = %q, %v; want out of scope", admission.Decision, err)
-		}
-	})
-	t.Run("a finding location resolves the same way its evidence does", func(t *testing.T) {
+	t.Run("a finding location resolves a basename to the candidate path", func(t *testing.T) {
 		request := newRequest("inspection: internal/a.go:3")
 		request.Result.Findings = []Finding{{
 			ID: "R3-001", Lens: "reliability", Location: "a.go:3", Severity: "WARNING",
@@ -846,16 +1011,26 @@ func TestAdmitArtifactResolvesUnambiguousBasenameCitations(t *testing.T) {
 			t.Fatalf("basename proof admission = %q, %v; want completed", admission.Decision, err)
 		}
 	})
-	t.Run("a citation carrying a directory prefix is not a basename", func(t *testing.T) {
+	t.Run("a proof citation carrying a directory prefix is not a basename", func(t *testing.T) {
 		// It said where it meant. Being wrong about that is not ambiguity to
 		// resolve, so it stays refused even though its last segment is unique.
-		_, admission, err := AdmitArtifact(t.Context(), newRequest("inspection: wrong/a.go:3"))
+		request := newRequest("inspection: internal/a.go:3")
+		request.Result.Findings = []Finding{{
+			ID: "R3-001", Lens: "reliability", Location: "internal/a.go:3", Severity: "WARNING",
+			Claim: "the candidate loses the retry error", ProofRefs: []string{"diff: wrong/a.go:3"},
+		}}
+		_, admission, err := AdmitArtifact(t.Context(), request)
 		if err == nil || admission.Decision != ArtifactAdmissionOutOfScope {
 			t.Fatalf("prefixed citation admission = %q, %v; want out of scope", admission.Decision, err)
 		}
 	})
-	t.Run("unknown basename stays out of scope", func(t *testing.T) {
-		_, admission, err := AdmitArtifact(t.Context(), newRequest("inspection: nowhere.go:1"))
+	t.Run("unknown proof basename stays out of scope", func(t *testing.T) {
+		request := newRequest("inspection: internal/a.go:3")
+		request.Result.Findings = []Finding{{
+			ID: "R3-001", Lens: "reliability", Location: "internal/a.go:3", Severity: "WARNING",
+			Claim: "the candidate loses the retry error", ProofRefs: []string{"diff: nowhere.go:1"},
+		}}
+		_, admission, err := AdmitArtifact(t.Context(), request)
 		if err == nil || admission.Decision != ArtifactAdmissionOutOfScope {
 			t.Fatalf("unknown basename admission = %q, %v; want out of scope", admission.Decision, err)
 		}
@@ -923,4 +1098,11 @@ func TestEvidenceReportsUnavailableInspectionPhrases(t *testing.T) {
 			t.Fatalf("evidenceReportsUnavailableInspection(%q) = %v, want %v", test.evidence, got, test.want)
 		}
 	}
+}
+
+// referenceOutsideRepository keeps the boolean shape the grammar tests read.
+func referenceOutsideRepository(value string, lookup func(string) (bool, error), resolveBasename func(string) (string, bool, error),
+	lookupSpaced func(string, []artifactReferenceToken, artifactReferenceToken) (bool, bool, error)) (outside bool, offender string, err error) {
+	reason, offender, err := referenceRefusal(value, lookup, resolveBasename, lookupSpaced)
+	return reason != "", offender, err
 }

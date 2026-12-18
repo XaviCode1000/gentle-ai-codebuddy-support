@@ -6,6 +6,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,15 +112,25 @@ var userWindowsArtifacts = []userWindowsArtifact{
 // userWindowsArtifacts are cached, keyed by their exact archive name; the
 // Main snapshot descriptor and every mutable/user artifact are acquired
 // through their own path and are never routed through userWindowsAcquire.
-// Every failure — an unresolvable LOCALAPPDATA, a creation error or a
-// foreign/aliased cache identity — is a bypass, never an install failure:
-// caching is a pure optimization.
-func userWindowsDownloadCacheDirectory() (string, bool) {
+// Every failure — an unresolvable LOCALAPPDATA, a creation error, a
+// foreign/aliased cache identity or a cache path that overlaps the
+// installation destination — is a bypass, never an install failure: caching
+// is a pure optimization. The overlap refusal preserves the publication
+// invariant that the destination is absent, or a completed owned
+// installation, at the mandatory pre-publication re-inspection: this cache is
+// created before publication, so a cache path that equals, contains or lives
+// inside the destination would make the installer create its own destination
+// and every fresh install would abort with "Windows selection changed before
+// publication".
+func userWindowsDownloadCacheDirectory(destination string) (string, bool) {
 	local, err := userWindowsLocalAppData()
 	if err != nil {
 		return "", false
 	}
 	cache := filepath.Join(local, "gentle-shell", "cache", "downloads")
+	if userWindowsCacheOverlaps(destination, cache) {
+		return "", false
+	}
 	if _, err := os.Lstat(cache); err != nil {
 		if !errors.Is(err, os.ErrNotExist) || os.MkdirAll(cache, 0700) != nil {
 			return "", false
@@ -130,46 +142,119 @@ func userWindowsDownloadCacheDirectory() (string, bool) {
 	return cache, true
 }
 
+// userWindowsCacheOverlaps reports whether the optional download cache and the
+// installation destination overlap in either direction, so the cache can never
+// create the destination before the pre-publication re-inspection. Paths that
+// share only a textual prefix (…\gentle-shell and …\gentle-shell2) are
+// siblings and do not overlap.
+func userWindowsCacheOverlaps(destination, cache string) bool {
+	return userWindowsPathWithin(destination, cache) || userWindowsPathWithin(cache, destination)
+}
+
+// userWindowsPathWithin reports whether child is parent or lives below it. An
+// unrepresentable relationship is reported as containment: an uncertain cache
+// path is refused rather than allowed to touch the destination.
+//
+// Two different drive letters are the one exception: filepath.Rel fails for
+// them, but they provably cannot contain each other, and treating that failure
+// as containment would disable the cache for every destination off the cache's
+// drive. Only plain drive-letter volumes (C: vs d:, compared
+// case-insensitively) qualify: a UNC share or a \\?\ spelling can name the
+// same storage as a drive letter, so those keep failing closed.
+func userWindowsPathWithin(parent, child string) bool {
+	if parent == "" || child == "" {
+		return false
+	}
+	parent, child = filepath.Clean(parent), filepath.Clean(child)
+	parentVolume, childVolume := filepath.VolumeName(parent), filepath.VolumeName(child)
+	if userWindowsDriveLetter(parentVolume) && userWindowsDriveLetter(childVolume) && !strings.EqualFold(parentVolume, childVolume) {
+		return false
+	}
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return true
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
+}
+
 // userWindowsDownloadCacheHit returns cached archive bytes only when the
 // exact-name entry is owned (no reparse point, current-SID owner, private
 // DACL, NTFS, canonical path), stays within the artifact byte bound and
 // matches the artifact descriptor's exact size and SHA-256. Anything else is
 // a miss; unverified cache bytes are never returned.
-func userWindowsDownloadCacheHit(ctx context.Context, artifact userWindowsArtifact) ([]byte, bool) {
+func userWindowsDownloadCacheHit(ctx context.Context, artifact userWindowsArtifact, destination string) ([]byte, bool) {
 	if ctx.Err() != nil {
 		return nil, false
 	}
-	cache, ok := userWindowsDownloadCacheDirectory()
+	cache, ok := userWindowsDownloadCacheDirectory(destination)
 	if !ok {
 		return nil, false
 	}
-	data, err := userWindowsRead(filepath.Join(cache, artifact.Archive), artifact.Bound)
-	if err != nil ||
-		(artifact.Size != 0 && int64(len(data)) != artifact.Size) ||
-		userWindowsSHA(data) != artifact.SHA {
+	entry := filepath.Join(cache, artifact.Archive)
+	data, err := userWindowsRead(entry, artifact.Bound)
+	if err != nil {
+		return nil, false
+	}
+	if (artifact.Size != 0 && int64(len(data)) != artifact.Size) || userWindowsSHA(data) != artifact.SHA {
+		// A partial or corrupt entry (for example left by a crash) would
+		// otherwise fail verification on every run: discard it so the
+		// verified download can take its place.
+		userWindowsDownloadCacheDiscard(entry)
 		return nil, false
 	}
 	return data, true
 }
 
+// userWindowsDownloadCacheDiscard removes entry only when it is an owned
+// regular file (current-SID owner, single link, no reparse point) inside the
+// already verified cache directory. Anything else is left untouched.
+func userWindowsDownloadCacheDiscard(entry string) {
+	info, err := os.Lstat(entry)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if _, err := userWindowsIdentity(entry, true); err != nil {
+		return
+	}
+	_ = os.Remove(entry)
+}
+
 // userWindowsDownloadCacheStore best-effort retains already verified supplier
-// bytes under their exact archive name. Any failure is dropped: a partial or
-// unverified entry is removed rather than left behind, and an entry another
-// concurrent install already stored is kept as found (it is re-verified
+// bytes under their exact archive name. The bytes are written to a private
+// temporary name first and renamed into place, so a crash never leaves a
+// partial entry under the final name. Any failure is dropped and the
+// temporary file removed; an entry another concurrent install already stored
+// is replaced by these equally verified bytes (and every entry is re-verified
 // before any later read).
-func userWindowsDownloadCacheStore(artifact userWindowsArtifact, data []byte) {
-	cache, ok := userWindowsDownloadCacheDirectory()
+func userWindowsDownloadCacheStore(artifact userWindowsArtifact, data []byte, destination string) {
+	cache, ok := userWindowsDownloadCacheDirectory(destination)
 	if !ok {
 		return
 	}
 	entry := filepath.Join(cache, artifact.Archive)
-	if err := userWindowsWrite(entry, data); err != nil && !errors.Is(err, os.ErrExist) {
-		_ = os.Remove(entry)
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return
+	}
+	temporary := entry + ".partial-" + hex.EncodeToString(suffix[:])
+	if err := userWindowsWrite(temporary, data); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			_ = os.Remove(temporary) // Only this call created the random name.
+		}
+		return
+	}
+	if err := os.Rename(temporary, entry); err != nil {
+		_ = os.Remove(temporary)
 	}
 }
 
-func userWindowsAcquire(ctx context.Context, artifact userWindowsArtifact, target string) ([]byte, error) {
-	if data, hit := userWindowsDownloadCacheHit(ctx, artifact); hit {
+// userWindowsAcquire returns the pinned supplier archive bytes for target:
+// served from the optional download cache when it holds a verified entry and
+// downloaded otherwise. The cache is only consulted when it cannot overlap the
+// installation destination; a refused cache is a bypass, never an install
+// failure.
+func userWindowsAcquire(ctx context.Context, artifact userWindowsArtifact, target, destination string) ([]byte, error) {
+	if data, hit := userWindowsDownloadCacheHit(ctx, artifact, destination); hit {
 		if err := userWindowsWrite(target, data); err != nil {
 			return nil, err
 		}
@@ -182,26 +267,49 @@ func userWindowsAcquire(ctx context.Context, artifact userWindowsArtifact, targe
 	if err := userWindowsWrite(target, data); err != nil {
 		return nil, err
 	}
-	userWindowsDownloadCacheStore(artifact, data)
+	userWindowsDownloadCacheStore(artifact, data, destination)
 	return data, nil
 }
 
+// userWindowsSupplierRedirect admits at most four HTTPS redirect hops without
+// userinfo or fragment to the fixed supplier hosts or a GitHub release-asset
+// host under githubusercontent.com. The pinned SHA/size, not the host,
+// authenticate the bytes.
+func userWindowsSupplierRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 4 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" {
+		return errors.New("Windows supplier redirect refused")
+	}
+	host := req.URL.Hostname()
+	if host != "nodejs.org" && host != "dl.google.com" && !userDownloadGitHubAssetHost(host) {
+		return errors.New("Windows supplier redirect host refused")
+	}
+	return nil
+}
+
+// userWindowsAcquireNetwork downloads one pinned supplier archive. Connect,
+// TLS and response-header timeouts bound each attempt, an inactivity timeout
+// bounds the body and userDownloadCeiling bounds the whole acquisition, so a
+// slow but progressing transfer completes. Transient failures are retried a
+// bounded number of times; a digest/size mismatch never is.
 func userWindowsAcquireNetwork(ctx context.Context, artifact userWindowsArtifact) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, userDownloadCeiling)
+	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableCompression = true
-	client := &http.Client{Transport: transport, Timeout: 90 * time.Second}
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	client := &http.Client{Transport: userDownloadIdle(transport, userDownloadIdleTimeout), CheckRedirect: userWindowsSupplierRedirect}
 	defer transport.CloseIdleConnections()
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) > 4 || req.URL.Scheme != "https" || req.URL.User != nil {
-			return errors.New("Windows supplier redirect refused")
-		}
-		host := req.URL.Hostname()
-		if host != "nodejs.org" && host != "dl.google.com" && host != "release-assets.githubusercontent.com" {
-			return errors.New("Windows supplier redirect host refused")
-		}
-		return nil
-	}
+	var data []byte
+	err := userDownloadRetry(ctx, func(ctx context.Context) error {
+		var attemptErr error
+		data, attemptErr = userWindowsFetchOnce(ctx, client, artifact)
+		return attemptErr
+	})
+	return data, err
+}
+
+func userWindowsFetchOnce(ctx context.Context, client *http.Client, artifact userWindowsArtifact) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifact.URL, nil)
 	if err != nil {
 		return nil, err
@@ -212,8 +320,11 @@ func userWindowsAcquireNetwork(ctx context.Context, artifact userWindowsArtifact
 		return nil, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > artifact.Bound {
-		return nil, errors.New("Windows supplier status/byte bound refused")
+	if err := userDownloadStatus(response.StatusCode); err != nil {
+		return nil, errors.Join(err, errors.New("Windows supplier status refused"))
+	}
+	if response.ContentLength > artifact.Bound {
+		return nil, errors.New("Windows supplier byte bound refused")
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, artifact.Bound+1))
 	if err != nil || int64(len(data)) > artifact.Bound || (artifact.Size != 0 && int64(len(data)) != artifact.Size) || userWindowsSHA(data) != artifact.SHA {
@@ -267,4 +378,9 @@ func userWindowsZIP(ctx context.Context, data []byte, artifact userWindowsArtifa
 		return nil, fmt.Errorf("Windows archive member missing: %s", member)
 	}
 	return selected, nil
+}
+
+// userWindowsDriveLetter reports whether volume is a plain drive letter such as C:.
+func userWindowsDriveLetter(volume string) bool {
+	return len(volume) == 2 && volume[1] == ':' && (volume[0]|0x20) >= 'a' && (volume[0]|0x20) <= 'z'
 }

@@ -21,7 +21,7 @@ import (
 	"syscall"
 	"time"
 
-	assets "github.com/gentleman-programming/gentle-ai/v4/scripts"
+	assets "github.com/gentleman-programming/gentle-ai/v5/scripts"
 )
 
 // The POSIX installation flow shared by Linux and darwin. Each platform keeps
@@ -242,6 +242,11 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 	if err != nil || req.Confirmation != confirmation {
 		return result, privateError("refused", errors.Join(err, errors.New("physical selection confirmation differs")))
 	}
+	release, err := userAcquireOperationLock(req.Destination)
+	if err != nil {
+		return result, err
+	}
+	defer userReleaseOperationLock(release, &err)
 	if _, statErr := os.Lstat(req.Destination); statErr == nil && userReconfigureTarget() != req.Destination {
 		manifest, err := userReadManifest(ctx, req.Destination)
 		if err != nil {
@@ -252,6 +257,9 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 		}
 		if err = userVerifyInstalledGlobal(ctx, req.Destination, manifest); err != nil {
 			return result, userGraphRepairError(req.Destination, req.Mode, err)
+		}
+		if err = userVerifyRecordedSuppliers(ctx, req.Destination, manifest); err != nil {
+			return result, err
 		}
 		if err = userNativeReadback(ctx, filepath.Join(manifest.Prefix, "lib/node_modules/gentle-pi/.gentle-ai")); err != nil {
 			return result, err
@@ -294,7 +302,7 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 		if userReconfigureTarget() != req.Destination {
 			return result, privateError("refused", errors.New("a component update requires the reconfigure target binding"))
 		}
-		recorded, manifestErr := userReadManifest(ctx, req.Destination)
+		recorded, manifestErr := userReadReusableManifest(ctx, req.Destination, scope)
 		if manifestErr != nil {
 			return result, privateError("refused", fmt.Errorf("component update requires a recorded installation: %w", manifestErr))
 		}
@@ -319,6 +327,15 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 		return result, err
 	}
 	root := filepath.Join(workspace, "installed")
+	userShellDetail(ctx, 2, 5, "Validating the stage preferences")
+	stageFiles, err := userValidateInstallStage(ctx, req.Mode, req.Experience)
+	if err != nil {
+		return result, err
+	}
+	userShellDetail(ctx, 2, 5, "Creating the private staging skeleton")
+	if err = userStageSkeleton(root); err != nil {
+		return result, err
+	}
 	if !scope.full {
 		userShellDetail(ctx, 2, 5, "Reusing unchanged components from the installation")
 		if err = userReuseComponents(ctx, root, req, existing, scope); err != nil {
@@ -326,7 +343,7 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 		}
 	}
 	userShellDetail(ctx, 2, 5, "Writing persona and recommended preferences")
-	if err = userPrepareInstallStage(ctx, root, req.Mode, req.Experience); err != nil {
+	if err = userStagePreferences(ctx, root, req.Mode, req.Experience, stageFiles); err != nil {
 		return result, err
 	}
 	userShellStep(ctx, 2, 5, "Private stage and preferences prepared")
@@ -393,7 +410,17 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 			return result, fmt.Errorf("agent rollback image: %w", err)
 		}
 	}
+	var list userReviewedList
 	if !scope.reused[UserComponentSDK] {
+		// Only Stable takes the generated reviewed-list route (S23/M4): the
+		// selected list is resolved once and written into the stage so the
+		// provisioner and the supplier check below verify exactly this list;
+		// its newest release is the version the generated lock pins. A Main
+		// preview request stages no list and keeps the frozen modern lock's
+		// stock base, exactly as before the route existed.
+		if list, err = userStageSDKReviewedList(ctx, root, req); err != nil {
+			return result, err
+		}
 		userShellDetail(ctx, 3, 5, "Installing the global runtime")
 		cmd := exec.CommandContext(ctx, node, helperPath, root, prefix, agent, finalPrefix, req.Destination, req.Mode, "install")
 		cmd.Dir, cmd.Env = filepath.Join(root, "project"), userEnvironment(root, prefix, agent)
@@ -401,12 +428,73 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 			return result, fmt.Errorf("global provisioning: %w; bounded output: %s", err, output)
 		}
 	} else {
+		// A reused SDK runs no supplier; its recorded version — or the frozen
+		// lock's for a manifest predating the field (S23/M3) — resolves the
+		// supplier authority below.
 		userShellDetail(ctx, 3, 5, "Reusing the installed global runtime")
 	}
 	pkg := filepath.Join(prefix, "lib/node_modules/gentle-pi")
-	for _, source := range []struct{ name, pin string }{{"scripts/gentle-ai-installer.mjs", userInstallerSHA}, {"runtime/gentle-ai-binary.mjs", privateNativeResolverSHA}} {
-		if _, err = userSourceFile(ctx, filepath.Join(pkg, source.name), -1, source.pin); err != nil {
-			return result, fmt.Errorf("authenticate native supplier %q: %w", source.name, err)
+	// The supplier files are advisory data since #5994: the generated lock's
+	// registry SRI anchors the tree, so a listed entry's digests only inform.
+	// A rebuilt Stable SDK resolves npm `latest` and compares its supplier
+	// digests against the staged selected list when listed, warning instead of
+	// refusing. A rebuilt Main preview SDK keeps the frozen lock's stock base,
+	// compared against the embedded entry like every pre-list install
+	// (S23/M4). A reused SDK carries its recorded version — or the frozen
+	// lock's version for a manifest predating the field (S23/M3) — and runs no
+	// supplier, so an entry is required only when one exists: the selected
+	// list first, then the embedded copy (S23/L1).
+	version := ""
+	var installerSHA, resolverSHA string
+	authenticate := true
+	if scope.reused[UserComponentSDK] {
+		if existing != nil {
+			version = existing.SDKVersion
+		}
+		if version == "" {
+			if version, err = userFrozenLockGentlePiVersion(); err != nil {
+				return result, err
+			}
+		}
+		if installerSHA, resolverSHA, authenticate, err = userReusedSupplierPins(ctx, version); err != nil {
+			return result, err
+		}
+	} else if userMainPreviewRequest(req) {
+		if version, err = userFrozenLockGentlePiVersion(); err != nil {
+			return result, err
+		}
+		if list, _, err = userEmbeddedReviewedList(); err != nil {
+			return result, err
+		}
+		if installerSHA, resolverSHA, err = userStableSupplierPins(list, version); err != nil {
+			return result, err
+		}
+	} else {
+		// The channel is the contract (#5994): the generated lock resolved npm
+		// `latest` and the resolved version is the install. The reviewed table
+		// only advises: compare the supplier digests when the installed
+		// version is listed on the staged selected list, warn otherwise.
+		if version, err = userStageGentlePiVersion(root); err != nil {
+			return result, err
+		}
+		if entry, found := list.Releases[version]; found {
+			installerSHA, resolverSHA = entry.Installer, entry.Binary
+		} else {
+			authenticate = false
+			userShellDetail(ctx, 3, 5, fmt.Sprintf("gentle-pi@%s is outside the reviewed supplier table; supplier file digests unchecked", version))
+		}
+	}
+	if authenticate {
+		for _, source := range []struct{ name, pin string }{{"scripts/gentle-ai-installer.mjs", installerSHA}, {"runtime/gentle-ai-binary.mjs", resolverSHA}} {
+			// Advisory: the physical readback still refuses (transport), but a
+			// digest that differs from the reviewed entry only warns.
+			stamp, stampErr := userSourceFile(ctx, filepath.Join(pkg, source.name), -1, "")
+			if stampErr != nil {
+				return result, fmt.Errorf("authenticate native supplier %q: %w", source.name, stampErr)
+			}
+			if digest := stamp[len(stamp)-64:]; digest != source.pin {
+				userShellDetail(ctx, 3, 5, fmt.Sprintf("Supplier advisory: gentle-pi@%s file %s differs from its reviewed entry", version, source.name))
+			}
 		}
 	}
 	if !scope.reused[UserComponentSDK] {
@@ -420,7 +508,7 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 	if err = userNativeReadback(ctx, filepath.Join(pkg, ".gentle-ai")); err != nil {
 		return result, fmt.Errorf("native supplier readback: %w", err)
 	}
-	if err = userVerifyGlobal(ctx, root, prefix, agent, finalPrefix, req.Destination, req.Mode); err != nil {
+	if err = userPostNativeReadback(ctx, root, prefix, agent, finalPrefix, req.Destination, req.Mode, scope, existing); err != nil {
 		return result, fmt.Errorf("post-native global readback: %w", err)
 	}
 	if req.Mode == "shared" && req.Experience != nil && !scope.reused[UserComponentContext7] {
@@ -441,7 +529,7 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 		userShellDetail(ctx, 4, 5, "Retaining the installed SDK channel")
 		mainSDK = existing.MainSDK
 	} else if mainSDK, err = userInstallMainSDK(ctx, root, req.Destination, prefix, agent, req.Experience); err != nil {
-		return result, fmt.Errorf("Main SDK + stock provider: %w", err)
+		return result, userMainSDKFailure("Main SDK + stock provider", err)
 	}
 	if _, statErr := os.Lstat(req.Destination); req.Mode == "agent" && errors.Is(statErr, os.ErrNotExist) {
 		// A fresh agent install sets Pi's own fd/rg aside inside the stage;
@@ -457,13 +545,15 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 	if err = userTools(ctx, root, agent, !scope.reused[UserComponentSDK]); err != nil {
 		return result, privateError("source", err)
 	}
-	if req.Mode == "separate" && existing != nil && !scope.reused[UserComponentSDK] {
+	var carryWindow *userCarryWindow
+	if req.Mode == "separate" {
 		// A rebuilt agent must not look like a fresh installation to the
 		// operator: provider logins, sessions, project state and user models
-		// survive every update through the recorded installation's agent.
-		userShellDetail(ctx, 4, 5, "Carrying the installation's operator state")
-		if err = userCarryAgentState(ctx, existing.Agent, agent); err != nil {
-			return result, fmt.Errorf("operator state carry: %w", err)
+		// survive every update through the recorded installation's agent; the
+		// isolated home, config and state hold the logins, links to the real
+		// home, model profiles and hook state.
+		if carryWindow, err = userCarryOperatorState(ctx, req.Destination, existing, !scope.reused[UserComponentSDK], root, agent, os.Stderr); err != nil {
+			return result, err
 		}
 	}
 	userShellDetail(ctx, 4, 5, "Recording supervisor provenance")
@@ -487,6 +577,16 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 	// Context7 pins are the deterministic derivations of this build.
 	if mainSDK == nil {
 		if manifest.SDKLockSHA, err = userSDKLockSHA(); err != nil {
+			return result, err
+		}
+		// Record the exact installed gentle-pi version: the stable update check
+		// compares it against the newest listed release of the selected
+		// reviewed list, which is the version the generated lock just pinned.
+		// A reused-SDK stage never reads a lock, because it may not carry one:
+		// it records the version the supplier check above authenticated — the
+		// recorded manifest's, or the frozen lock's for a manifest predating
+		// the field (S23/M3).
+		if manifest.SDKVersion, err = userRecordedSDKVersion(root, scope.reused[UserComponentSDK], version); err != nil {
 			return result, err
 		}
 	}
@@ -519,6 +619,9 @@ func userRunInstall(ctx context.Context, req UserInstallRequest) (result UserIns
 	userShellStepBegin(ctx, 5, 5, "Publish, verify and register the installation")
 	userShellDetail(ctx, 5, 5, "Publishing the staged installation")
 	result, err = userPublishManifest(ctx, root, prefix, agent, manifest)
+	if err == nil {
+		userReportCarryWindow(carryWindow, req.Destination, os.Stderr)
+	}
 	if err == nil {
 		userShellDetail(ctx, 5, 5, "Registering the published installation")
 		userShellStep(ctx, 5, 5, "Published, verified and registered")
@@ -556,10 +659,10 @@ func userPublishManifest(ctx context.Context, root, prefix, agent string, manife
 		}
 	}
 	freshPrefix, identityErr := userIdentity(prefix)
-	if identityErr != nil || freshPrefix != manifest.PrefixIdentity {
+	if identityErr != nil || !userIdentityMatches(manifest.PrefixIdentity, freshPrefix) {
 		return result, privateError("preimage", identityErr)
 	}
-	if freshAgent, identityErr := userSelectedAgentIdentity(manifest.Mode, agent); identityErr != nil || freshAgent != manifest.AgentIdentity {
+	if freshAgent, identityErr := userSelectedAgentIdentity(manifest.Mode, agent); identityErr != nil || !userIdentityMatches(manifest.AgentIdentity, freshAgent) {
 		return result, privateError("preimage", identityErr)
 	}
 	if err = privateDestination(manifest.Destination); err != nil || ctx.Err() != nil {
@@ -688,9 +791,18 @@ func userRecover(ctx context.Context, args []string, stdout io.Writer) error {
 	return err
 }
 
-const userInstallerSHA = "8679f49d3675323bf7ff5c24321f08016bb0f8e79ded307b5900c37648f52470"
-const privateNativeResolverSHA = "61bb8e7e23864a15243882fc029f25f64118d593088cd7f64c3bb519dcf80b80"
 const privateNativeInvoke = `import {installGentleAi} from './scripts/gentle-ai-installer.mjs'; const packageRoot=process.cwd(); await installGentleAi({packageRoot});`
+
+// userStableSupplierPins returns the reviewed supplier file digests for the
+// given gentle-pi version from the selected reviewed supplier list — the
+// repository's only copy of the reviewed table.
+func userStableSupplierPins(list userReviewedList, version string) (installer, resolver string, err error) {
+	entry, ok := list.Releases[version]
+	if !ok {
+		return "", "", fmt.Errorf("reviewed supplier list has no entry for gentle-pi %s", version)
+	}
+	return entry.Installer, entry.Binary, nil
+}
 
 // userWriteBootstrapHelpers writes the staged provisioning helpers. They are
 // needed by both the fresh Node bootstrap and a component-scoped reuse (the
@@ -724,7 +836,7 @@ func userBootstrap(ctx context.Context, root, workspace string) error {
 	}
 	defer client.CloseIdleConnections()
 	archive := filepath.Join(workspace, "node.tgz")
-	if err := privateColdFetch(ctx, client, archive, privateColdSize, privateColdSHA); err != nil {
+	if err := userBootstrapFetch(ctx, client, archive); err != nil {
 		return err
 	}
 	if err := userWriteBootstrapHelpers(root); err != nil {
@@ -739,6 +851,24 @@ func userBootstrap(ctx context.Context, root, workspace string) error {
 		return fmt.Errorf("Node bootstrap: %w; bounded output: %s", err, output)
 	}
 	return userBootstrapPublish(ctx, output, filepath.Join(root, "runtime/node"))
+}
+
+// userBootstrapFetch retries the pinned Node download on transient failures.
+// privateColdFetch creates the archive exclusively, so a retry first removes
+// the partial archive its own failed attempt left; a pre-existing archive is
+// never removed and still refuses the fetch.
+func userBootstrapFetch(ctx context.Context, client *http.Client, archive string) error {
+	_, statErr := os.Lstat(archive)
+	preexisting := !errors.Is(statErr, os.ErrNotExist)
+	attempts := 0
+	return userDownloadRetry(ctx, func(ctx context.Context) error {
+		if attempts++; attempts > 1 && !preexisting {
+			if err := os.Remove(archive); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return privateError("acquisition", err)
+			}
+		}
+		return privateColdFetch(ctx, client, archive, privateColdSize, privateColdSHA)
+	})
 }
 
 // Selected Shared tools are never replaced. AGENT/bin must be absent or an
@@ -777,38 +907,18 @@ func userToolsAcquire(ctx context.Context, root string) error {
 	if err := privateNativeDirectory(archives); err != nil {
 		return err
 	}
-	client, err := privateColdClient()
+	client, err := userToolsClient()
 	if err != nil {
 		return err
 	}
-	transport := client.Transport.(*http.Transport)
-	transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-	transport.TLSClientConfig.ServerName = "" // Verify each actual HTTPS host.
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) > 4 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" || req.URL.Host != "release-assets.githubusercontent.com" {
-			return privateError("acquisition", nil)
-		}
-		return nil
-	}
 	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, userDownloadCeiling)
+	defer cancel()
 	for _, source := range userToolSources {
 		url := "https://github.com/" + source.repo + "/releases/download/" + source.tag + "/" + source.stem + ".tar.gz"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		data, err := userToolFetch(ctx, client, url, source)
 		if err != nil {
 			return err
-		}
-		response, err := client.Do(req)
-		if err != nil {
-			return privateError("acquisition", err)
-		}
-		encoding := response.Header.Values("Content-Encoding")
-		if response.StatusCode != 200 || response.ContentLength != source.size || response.Uncompressed || response.TLS == nil || len(response.TLS.VerifiedChains) == 0 || len(encoding) > 1 || (len(encoding) == 1 && encoding[0] != "" && encoding[0] != "identity") {
-			return privateError("acquisition", errors.Join(response.Body.Close(), errors.New("helper response refused")))
-		}
-		data, readErr := io.ReadAll(io.LimitReader(response.Body, source.size+1))
-		err = errors.Join(readErr, response.Body.Close(), ctx.Err())
-		if err != nil || int64(len(data)) != source.size || fmt.Sprintf("%x", sha256.Sum256(data)) != source.pin {
-			return privateError("acquisition", err)
 		}
 		if err := userToolWrite(filepath.Join(archives, source.name+".tgz"), data, 0600); err != nil {
 			return err
@@ -818,6 +928,65 @@ func userToolsAcquire(ctx context.Context, root string) error {
 		}
 	}
 	return nil
+}
+
+// userToolRedirect admits at most four HTTPS redirect hops without userinfo,
+// fragment or explicit port to a GitHub release-asset host under
+// githubusercontent.com. The pinned SHA/size, not the host, authenticate the
+// bytes.
+func userToolRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 4 || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Fragment != "" || req.URL.Port() != "" || !userDownloadGitHubAssetHost(req.URL.Hostname()) {
+		return privateError("acquisition", nil)
+	}
+	return nil
+}
+
+// userToolsClient keeps the cold client's connect/TLS/response-header bounds
+// but replaces its whole-request timeout with a body inactivity timeout; the
+// caller bounds the whole acquisition with userDownloadCeiling.
+func userToolsClient() (*http.Client, error) {
+	client, err := privateColdClient()
+	if err != nil {
+		return nil, err
+	}
+	transport := client.Transport.(*http.Transport)
+	transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	transport.TLSClientConfig.ServerName = "" // Verify each actual HTTPS host.
+	client.Transport = userDownloadIdle(transport, userDownloadIdleTimeout)
+	client.Timeout = 0
+	client.CheckRedirect = userToolRedirect
+	return client, nil
+}
+
+// userToolFetch downloads one pinned tool archive, retrying only transient
+// failures. A size or SHA-256 mismatch is final.
+func userToolFetch(ctx context.Context, client *http.Client, url string, source userToolSource) ([]byte, error) {
+	var data []byte
+	err := userDownloadRetry(ctx, func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		response, err := client.Do(req)
+		if err != nil {
+			return privateError("acquisition", err)
+		}
+		if err := userDownloadStatus(response.StatusCode); err != nil {
+			return privateError("acquisition", errors.Join(err, response.Body.Close()))
+		}
+		encoding := response.Header.Values("Content-Encoding")
+		if response.ContentLength != source.size || response.Uncompressed || response.TLS == nil || len(response.TLS.VerifiedChains) == 0 || len(encoding) > 1 || (len(encoding) == 1 && encoding[0] != "" && encoding[0] != "identity") {
+			return privateError("acquisition", errors.Join(response.Body.Close(), errors.New("helper response refused")))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, source.size+1))
+		err = errors.Join(readErr, response.Body.Close(), ctx.Err())
+		if err != nil || int64(len(body)) != source.size || fmt.Sprintf("%x", sha256.Sum256(body)) != source.pin {
+			return privateError("acquisition", err)
+		}
+		data = body
+		return nil
+	})
+	return data, err
 }
 
 func userToolBinary(ctx context.Context, archives string, source userToolSource) ([]byte, error) {
@@ -902,6 +1071,18 @@ func userProvisionAssets(ctx context.Context, root string, stage bool) error {
 		}
 	}
 	return nil
+}
+
+// userPostNativeReadback verifies the staged global tree after the native
+// supplier step. A reused Main preview SDK carries an agent that already
+// selects runtime/main-sdk, so it verifies that selection exactly as a fresh
+// Main composition does; the stock verify would refuse it with "selected
+// settings bindings changed". Every other stage verifies the stock package.
+func userPostNativeReadback(ctx context.Context, root, prefix, agent, finalPrefix, finalRoot, mode string, scope userInstallScope, existing *userManifest) error {
+	if scope.reused[UserComponentSDK] && existing != nil && existing.MainSDK != nil {
+		return userMainSDKAction(ctx, root, finalRoot, prefix, agent, *existing.MainSDK, userMainSDKSelectedAction)
+	}
+	return userVerifyGlobal(ctx, root, prefix, agent, finalPrefix, finalRoot, mode)
 }
 
 func userVerifyGlobal(ctx context.Context, root, prefix, agent, finalPrefix, finalRoot, mode string) error {
@@ -1028,8 +1209,44 @@ func userNativeSemver(version string) bool {
 	return err == nil && matched
 }
 
+// userRecordedChecks names the recorded-installation verifications that apply
+// to an update. A component in scope is replaced from the running build, so
+// verifying its recorded bytes would refuse the update that replaces them. The
+// supervisor is never reused either, so only the strict read verifies it.
+type userRecordedChecks struct {
+	node      bool
+	sdk       bool
+	codegraph bool
+}
+
+func userRecordedChecksFor(reuse *userInstallScope) userRecordedChecks {
+	if reuse == nil {
+		return userRecordedChecks{node: true, sdk: true, codegraph: true}
+	}
+	return userRecordedChecks{
+		node:      reuse.reused[UserComponentNode],
+		sdk:       reuse.reused[UserComponentSDK],
+		codegraph: reuse.reused[UserComponentCodeGraph],
+	}
+}
+
 func userReadManifest(ctx context.Context, root string) (userManifest, error) {
+	return userReadRecordedManifest(ctx, root, nil)
+}
+
+// userReadReusableManifest validates the recorded installation a component-
+// scoped update is about to reuse. It proves exactly what the update keeps: the
+// manifest identity, the bin bindings, the custody of the installer-owned
+// inventory, and the pins of the components outside scope. The recorded
+// provisioner is never executed and a component in scope is never pinned,
+// because the stage rebuilds both from the running build.
+func userReadReusableManifest(ctx context.Context, root string, scope userInstallScope) (userManifest, error) {
+	return userReadRecordedManifest(ctx, root, &scope)
+}
+
+func userReadRecordedManifest(ctx context.Context, root string, reuse *userInstallScope) (userManifest, error) {
 	var manifest userManifest
+	checks := userRecordedChecksFor(reuse)
 	if _, err := privateDirectory(filepath.Dir(root)); err != nil {
 		return manifest, err
 	}
@@ -1051,8 +1268,10 @@ func userReadManifest(ctx context.Context, root string) (userManifest, error) {
 		if manifest.Mode != "separate" && manifest.Mode != "shared" && manifest.Mode != "agent" {
 			return manifest, privateError("refused", errors.New("CodeGraph requires a Separate, Shared or agent manifest"))
 		}
-		if err := userCodeGraphReadback(ctx, root); err != nil {
-			return manifest, fmt.Errorf("CodeGraph retained integrity: %w", err)
+		if checks.codegraph {
+			if err := userCodeGraphReadback(ctx, root); err != nil {
+				return manifest, fmt.Errorf("CodeGraph retained integrity: %w", err)
+			}
 		}
 	}
 	for _, name := range []string{"gentle-shell", "pi"} {
@@ -1061,36 +1280,96 @@ func userReadManifest(ctx context.Context, root string) (userManifest, error) {
 			return manifest, err
 		}
 	}
-	if actual, err := userIdentity(manifest.Prefix); err != nil || actual != manifest.PrefixIdentity {
+	if actual, err := userIdentity(manifest.Prefix); err != nil || !userIdentityMatches(manifest.PrefixIdentity, actual) {
 		return manifest, privateError("preimage", err)
 	}
-	if actual, err := userSelectedAgentIdentity(manifest.Mode, manifest.Agent); err != nil || actual != manifest.AgentIdentity {
+	if actual, err := userSelectedAgentIdentity(manifest.Mode, manifest.Agent); err != nil || !userIdentityMatches(manifest.AgentIdentity, actual) {
 		return manifest, privateError("preimage", err)
 	}
-	for _, source := range []struct{ path, pin string }{{"supervisor", manifest.SupervisorSHA}, {"runtime/node/bin/node", privateNativeNodeSHA}} {
-		if len(source.pin) != 64 {
-			return manifest, privateError("source", nil)
-		}
-		if _, err := privateNativeFile(ctx, filepath.Join(root, source.path), 0700, -1, source.pin); err != nil {
+	if reuse == nil {
+		if err := userRecordedPin(ctx, root, "supervisor", manifest.SupervisorSHA); err != nil {
 			return manifest, err
 		}
 	}
-	if err := userTools(ctx, root, manifest.Agent, false); err != nil {
-		return manifest, privateError("source", err)
+	if checks.node {
+		if err := userRecordedPin(ctx, root, "runtime/node/bin/node", privateNativeNodeSHA); err != nil {
+			return manifest, err
+		}
 	}
-	if manifest.MainSDK != nil {
-		if err := userVerifyInstalledGlobal(ctx, root, manifest); err != nil {
+	if checks.sdk {
+		if err := userTools(ctx, root, manifest.Agent, false); err != nil {
+			return manifest, privateError("source", err)
+		}
+	}
+	if reuse == nil {
+		if manifest.MainSDK != nil {
+			if err := userVerifyInstalledGlobal(ctx, root, manifest); err != nil {
+				return manifest, err
+			}
+		}
+	} else if manifest.MainSDK != nil {
+		if err := userVerifyReusableMain(ctx, root, manifest, checks); err != nil {
 			return manifest, err
 		}
 	}
 	return manifest, nil
 }
 
+func userRecordedPin(ctx context.Context, root, relative, pin string) error {
+	if len(pin) != 64 {
+		return privateError("source", nil)
+	}
+	// The pinned supervisor and node binaries are large; the stamp cache keeps
+	// the full privateNativeFile hash for starts where ctime proves the bytes
+	// unchanged (user_launch_pin_cache_unix.go).
+	_, err := userPinnedFileCached(ctx, root, relative, 0700, pin)
+	return err
+}
+
+// userVerifyReusableMain proves a recorded Main tree can be reused without
+// executing the provisioner it recorded: the stage writes that helper from the
+// running build before it runs anything. A reused SDK is still compared against
+// the snapshot its manifest recorded.
+func userVerifyReusableMain(ctx context.Context, root string, manifest userManifest, checks userRecordedChecks) error {
+	if err := userMainBindingShape(root, manifest); err != nil {
+		return err
+	}
+	if checks.sdk {
+		return userCompareMainSource(ctx, root, *manifest.MainSDK)
+	}
+	return nil
+}
+
+// userRecordedAgent names the agent a rebuilt separate installation carries
+// operator state from. Its destination fixes the agent, so a recorded tree that
+// refused strict verification still contributes its operator state instead of
+// rebuilding the agent as if this were a fresh installation.
+func userRecordedAgent(destination string, recorded *userManifest) (string, bool) {
+	agent := filepath.Join(destination, "agent")
+	if recorded != nil {
+		agent = recorded.Agent
+	}
+	if _, err := os.Lstat(agent); err != nil {
+		return "", false
+	}
+	return agent, true
+}
+
 func userLaunchCommand(ctx context.Context, root string, manifest userManifest, cli string, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, filepath.Join(root, "runtime/node/bin/node"), append([]string{cli}, args...)...)
 	// Read-only stock Git probes must not refresh the caller's index. Explicit
 	// Git writes still take their mandatory locks.
-	cmd.Env = append(userEnvironment(root, manifest.Prefix, manifest.Agent), "GIT_OPTIONAL_LOCKS=0")
+	// The launched program is Gentle Shell: gentle-pi publishes its desktop feed only when
+	// the program identity says so (Gentleman-Programming/gentle-shell#3419). The service env
+	// below is replaced here, so the entry belongs to this list. Stock `pi` and
+	// `gentle-shell` share this launch (one binding, hash-verified on reread), so both carry
+	// the identity by design; the PNPM launcher splits roles instead. The caller's
+	// interactive-host marker is replaced away with it, so it rides here too (#6472).
+	cmd.Env = append(append(userEnvironment(root, manifest.Prefix, manifest.Agent), "GIT_OPTIONAL_LOCKS=0"), userProgramIdentityEnv()...)
+	cmd.Env = append(cmd.Env, userInteractiveHostEnvironment()...)
+	// Shared memory: only the outer entry's Engram decision, never caller env;
+	// a Separate launch without one runs with memory disabled.
+	cmd.Env = append(cmd.Env, userEngramSeparateLaunch(manifest.Mode, userEngramContextEnv(ctx))...)
 	// GGA is retired from the shell installer: no runtime PATH is extended.
 	userCodeGraphLaunchEnv(root, manifest, cmd)
 	return cmd // Empty Dir inherits the caller's project, not the installer stage.
@@ -1109,8 +1388,132 @@ func userRootRiskBannerUID(stderr io.Writer, uid int) {
 	_, _ = fmt.Fprintln(stderr, "WARNING: running as root; the private installation sandbox (capability drop, NoNewPrivileges, delegated unit limits) is disabled for this root-risk installation")
 }
 
+// userLaunchSealRead reads a small installer-owned JSON file for the launch
+// drift probe. The probe only decides which refusal to emit, so it uses a
+// relaxed custody check — regular file, caller-owned, bounded size — without
+// darwin's extended-metadata custody (BSD flags, ACL, quarantine). A probe
+// misread can only skip the self-update guidance and defer to the strict
+// verify, which keeps the full custody and remains the authority. This keeps
+// the inconclusive-fallback behavior identical on Linux and darwin.
+func userLaunchSealRead(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("seal %q is not a regular file", path)
+	}
+	stat, ok := before.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Getuid()) {
+		return nil, fmt.Errorf("seal %q is not owned by the caller", path)
+	}
+	if before.Size() > 1<<20 {
+		return nil, fmt.Errorf("seal %q exceeds the read bound", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(before, after) || after.Size() != before.Size() || int64(len(data)) != before.Size() {
+		return nil, errors.New("seal changed during read")
+	}
+	return data, nil
+}
+
+// userLaunchInstalledPiVersion returns the installed pi-coding-agent version
+// recorded by its own package.json, or ok=false when the read is inconclusive.
+func userLaunchInstalledPiVersion(ctx context.Context, prefix string) (version string, ok bool) {
+	data, err := userLaunchSealRead(ctx, filepath.Join(prefix, "lib/node_modules/@earendil-works/pi-coding-agent/package.json"))
+	if err != nil {
+		return "", false
+	}
+	var metadata struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(data, &metadata) != nil || metadata.Name != "@earendil-works/pi-coding-agent" || metadata.Version == "" {
+		return "", false
+	}
+	return metadata.Version, true
+}
+
+// userLaunchRecordedPiVersion returns the pi-coding-agent version sealed in the
+// installation's global graph, or ok=false when the seal is absent or malformed.
+func userLaunchRecordedPiVersion(ctx context.Context, root string) (version string, ok bool) {
+	data, err := userLaunchSealRead(ctx, filepath.Join(root, "state/global-graph.json"))
+	if err != nil {
+		return "", false
+	}
+	var observed []struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(data, &observed) != nil {
+		return "", false
+	}
+	for _, entry := range observed {
+		if entry.Name == "@earendil-works/pi-coding-agent" && entry.Version != "" {
+			return entry.Version, true
+		}
+	}
+	return "", false
+}
+
+// userLaunchGlobalDrift reports the installed and recorded pi-coding-agent
+// versions and whether the installed version is strictly newer — the residue
+// of a genuine Pi self-update. The installer's intentional prior-cohort
+// transition moves to an OLDER version and is never reported as drift: it
+// falls through to the strict verify, which already compares the prior cohort
+// against state/prior-global-graph.json. Malformed or inconclusive reads also
+// defer to verify (fail-closed).
+func userLaunchGlobalDrift(ctx context.Context, root, prefix string) (installed, recorded string, drifted bool) {
+	installed, ok := userLaunchInstalledPiVersion(ctx, prefix)
+	if !ok {
+		return "", "", false
+	}
+	recorded, ok = userLaunchRecordedPiVersion(ctx, root)
+	if !ok {
+		return "", "", false
+	}
+	if !userReviewedListSemver(installed) || !userReviewedListSemver(recorded) {
+		return installed, recorded, false
+	}
+	return installed, recorded, userReviewedListVersionLess(recorded, installed)
+}
+
+// userLaunchSelfUpdateError describes the detected self-update and points to
+// the in-place TUI reconfigure that re-acquires and re-seals the graph. It
+// never advises deleting the target or installing into a different one.
+func userLaunchSelfUpdateError(root, installed, recorded string) error {
+	return fmt.Errorf("Gentle Shell refused launch: Pi was self-updated in place (installed @earendil-works/pi-coding-agent %s, recorded graph seal %s), so the authenticated global graph no longer matches.\nRepair in place: run `gentle-ai shell install` (no flags) and choose to reconfigure this existing installation at %q, which re-acquires and re-seals the graph with the new Pi version. Do not delete the target or install into a different one.", installed, recorded, root)
+}
+
+// userLaunchVerify lets tests substitute the stock verifier; production runs
+// userVerifyInstalledGlobal.
+var userLaunchVerify = userVerifyInstalledGlobal
+
+// userLaunchPrepare runs the pre-exec verification for a stock launch. A Pi
+// self-update is refused with actionable in-place repair guidance instead of
+// being silently re-provisioned (issue #5812); non-drift verification keeps its
+// existing repair error. Main SDK installs verify through userReadManifest and
+// never reach this path.
+func userLaunchPrepare(ctx context.Context, root string, manifest userManifest) error {
+	if installed, recorded, drifted := userLaunchGlobalDrift(ctx, root, manifest.Prefix); drifted {
+		return userLaunchSelfUpdateError(root, installed, recorded)
+	}
+	if err := userLaunchVerify(ctx, root, manifest); err != nil {
+		return userGraphRepairError(root, manifest.Mode, err)
+	}
+	return nil
+}
+
 func userLaunch(ctx context.Context, root string, args []string, stdin io.Reader, stdout, stderr io.Writer) (err error) {
 	userRootRiskBanner(stderr)
+	ctx = userEngramLaunchScope(ctx, root, args)
 	manifest, err := userReadManifest(ctx, root)
 	if err != nil {
 		return err
@@ -1119,8 +1522,23 @@ func userLaunch(ctx context.Context, root string, args []string, stdin io.Reader
 	if _, err := userSourceFile(ctx, cli, -1, ""); err != nil {
 		return userGraphRepairError(root, manifest.Mode, err)
 	}
-	if err := userVerifyInstalledGlobal(ctx, root, manifest); err != nil {
-		return userGraphRepairError(root, manifest.Mode, err)
+	// userReadManifest already proved the Main SDK graph for this exact launch
+	// (its reuse==nil path runs userVerifyInstalledGlobal for MainSDK) and only
+	// stat/read operations ran since; re-running the provisioner here doubled
+	// every launch's verification cost while leaving the unverified window at
+	// least as wide as the one it closed. Stock-only installs keep their single
+	// pre-exec verification, which only this call performs. A Pi self-update
+	// that rewrote the authenticated prefix is refused here with in-place repair
+	// guidance (issue #5812), never repaired inside verify.
+	if manifest.MainSDK == nil {
+		if err := userLaunchPrepare(ctx, root, manifest); err != nil {
+			return err
+		}
+	}
+	// S23/M1: a tree without a staged reviewed list keeps its supplier files
+	// authenticated against the embedded entry on every launch.
+	if err := userVerifyRecordedSuppliers(ctx, root, manifest); err != nil {
+		return err
 	}
 	if err := userNativeReadback(ctx, filepath.Join(manifest.Prefix, "lib/node_modules/gentle-pi/.gentle-ai")); err != nil {
 		return err
@@ -1148,6 +1566,11 @@ func userLaunch(ctx context.Context, root string, args []string, stdin io.Reader
 		}
 		if readbackErr := userVerifyInstalledGlobal(context.Background(), root, manifest); readbackErr != nil {
 			failure := privateError("uncertain", errors.Join(err, readbackErr))
+			failure.Workspace, failure.Destination = root, manifest.Prefix
+			return failure
+		}
+		if supplierErr := userVerifyRecordedSuppliers(context.Background(), root, manifest); supplierErr != nil {
+			failure := privateError("uncertain", errors.Join(err, supplierErr))
 			failure.Workspace, failure.Destination = root, manifest.Prefix
 			return failure
 		}

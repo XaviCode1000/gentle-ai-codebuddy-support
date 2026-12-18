@@ -10,9 +10,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/reviewerprovider"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/reviewtransaction"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewerprovider"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewtransaction"
 )
 
 var errReviewProviderRefuterNotRequired = errors.New("provider refuter request has no severe candidate-caused findings; continue through the remaining capture route") // refusal:by-design operator-knowledge: the native closure branch consumes this sentinel and derives the remaining capture transition; no caller-selected command exists
@@ -382,6 +382,15 @@ func reviewProviderMaterializeEvidence(ctx context.Context, repo, runtime string
 		return nil, reviewLensContextInspectionFailure(ctx, err)
 	}
 	defer deps.close(inspector)
+	return reviewProviderMaterializeEvidenceFrom(ctx, deps, inspector, runtime)
+}
+
+// reviewProviderMaterializeEvidenceFrom reads the evidence through an inspector
+// the caller already prepared and owns. A caller that has just measured the same
+// frozen candidate (the STATUS budget probe) passes its inspector so the
+// per-path patch reads it memoized are served from that cache instead of
+// spawning Git again (issue #4655).
+func reviewProviderMaterializeEvidenceFrom(ctx context.Context, deps reviewLensContextDeps, inspector reviewLensCandidateInspector, runtime string) ([]reviewProviderEvidence, error) {
 	frozen := inspector.FrozenCandidateContext()
 	budget := reviewLensContextRuntimeBudget(runtime)
 	rawNumstat, err := deps.inspect(ctx, inspector, "numstat", -1, "")
@@ -448,6 +457,10 @@ func reviewProviderRolePrompt(contract reviewProviderRoleContract, request any, 
 		instruction += reviewProviderRefuterRequestContext(refuter.RequestContext)
 	}
 	if targeted, ok := request.(reviewProviderTargetedValidatorRequest); ok {
+		// gentle-ai#6404: the inspection command is offered only where the
+		// runtime can actually run it, so a tool-free runtime is never handed a
+		// command it cannot execute.
+		instruction += "\n\n" + reviewerprovider.TargetedValidatorInspectionInstruction(model.AgentID(runtime))
 		// JSON necessarily escapes policy line breaks. Materialize the same
 		// request-bound bytes before the machine-readable input so the validator
 		// can inspect the exact frozen policy text without a second policy model.
@@ -943,8 +956,8 @@ func providerSHA256(value string) bool {
 // not exist until a lens has run. Guessing them would refuse candidates that
 // fit, so they stay bounded where they are produced, by reviewProviderRolePrompt
 // itself and by the corrective retry.
-func reviewProviderRoleEnvelopeFloor(ctx context.Context, repo, runtime, frozenPolicy, requestContext string, snapshot reviewtransaction.Snapshot) error {
-	evidence, err := reviewProviderMaterializeEvidence(ctx, repo, runtime, snapshot)
+func reviewProviderRoleEnvelopeFloor(ctx context.Context, deps reviewLensContextDeps, inspector reviewLensCandidateInspector, runtime, frozenPolicy, requestContext string) error {
+	evidence, err := reviewProviderMaterializeEvidenceFrom(ctx, deps, inspector, runtime)
 	if err != nil {
 		return err
 	}

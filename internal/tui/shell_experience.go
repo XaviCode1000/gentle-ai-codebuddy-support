@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/cli"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/shellinstaller"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/tui/screens"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/cli"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/shellinstaller"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/tui/screens"
 )
 
 // The ordinary Welcome starts with the agreed product preset. Incoming requests
@@ -355,6 +355,9 @@ func (m Model) shellInstallView() string {
 	}
 	if m.shellManage != nil {
 		manage := m.shellManage
+		if manage.backups != nil {
+			return screens.RenderShellBackups(shellBackupsView(manage), manage.backups.cursor, m.Width, m.Height)
+		}
 		if manage.confirm || manage.uninstalled {
 			errText := ""
 			if manage.uninstallErr != nil {

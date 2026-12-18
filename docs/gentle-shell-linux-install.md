@@ -6,9 +6,10 @@ Other platforms: [macOS](gentle-shell-macos-install.md) and [Windows](gentle-she
 
 ## Requirements
 
-- Non-root Linux amd64; an already-qualified execution boundary or an existing delegated **systemd user manager >=254**. No sudo, new-delegation or container fallback.
+- Non-root Linux amd64; an already-qualified execution boundary or an existing delegated **systemd user manager >=254**. No sudo, new-delegation or container fallback. Other architectures (for example arm64) are refused at inspect, before any download, with `unsupported host: Linux <arch>; supported: Linux amd64 ...`.
+- The target parent must be on a mount that allows execution. A `noexec` mount is refused at inspect, before any download; choose a target under your home directory or remount without `noexec`.
 - **Root opt-in**: root installs refuse by default with a full explanation. A root operator may accept the risk explicitly — `--accept-root-risk` on the CLI, or typing `I accept the risk` on the installer TUI warning screen — and every accepted root run then uses the same sandbox properties through a transient **system** unit, records `rootRisk` in the manifest, and prints a sandbox-disabled warning on every launch. Delegated operations refuse with named causes where root has no support (for example the fresh native slice); the private-sandbox guarantees never silently pretend to hold for root.
-- Physical execution checks: cgroup2, capabilities **0**, NoNewPrivs **1**, memory **3 GiB**, swap **0**, CPU **1**, tasks **64**. Missing prerequisites refuse before package JavaScript runs.
+- Physical execution checks: cgroup2, capabilities **0**, NoNewPrivs **1**, memory **8 GiB**, swap **0**, CPU **4**, tasks **512** by default ([adjustable](#unit-limits)). Missing prerequisites refuse before package JavaScript runs.
 - The manager route requires a physically trusted stock `/usr/bin/setpriv` (util-linux). It clears inherited/ambient capabilities and sets NoNewPrivs before the supervisor starts; the supervisor still verifies all four active capability sets, UID and exact cgroup limits. The manager and its bounding set are not reconfigured; this is not full Guest qualification.
 - Selected roots and target parent: owned, private and on one filesystem. Use absolute paths containing only ASCII letters, digits, `/`, `_`, `.` and `-`, including parents; aliases/collisions refuse. TARGET, selected prefix and agent must be mutually disjoint (none contains another).
 - Supervisor executable and ancestors: current-user or root owned, not group/other writable; only root-owned sticky `/tmp` is excepted. Refusals name the unsafe ancestor. Use a qualifying location, not permission changes to an unrelated shared prefix.
@@ -51,7 +52,38 @@ For Shared, use `--mode shared` and supply `--prefix /owned/selected-prefix --ag
 
 Launch `TARGET/bin/gentle-shell` or `TARGET/bin/pi`. Normal launches have no installer menu; `TARGET/bin/gentle-shell install` reopens it. Separate publishes `~/.local/bin/gentle-shell` and `~/.local/bin/gs`. When `~/.local/bin` is not on the PATH of the terminal that started the install, it appends one marked line, `export PATH="$HOME/.local/bin:$PATH" # gentle-ai: gentle-shell launcher`, to the startup file your shell reads for new terminals: `$ZDOTDIR/.zshrc` (or `~/.zshrc`) for zsh, `~/.bashrc` for bash, `conf.d/gentle-ai-shell.fish` (the same line in fish syntax) for fish, and `~/.profile` otherwise. It never writes through a symlink, never adds the line twice, and prints the line to add by hand when it may not edit that file. Uninstall removes exactly that line and deletes the file only when nothing at all is left in it (0 bytes). The installer does not otherwise modify PATH or shell files, replace an unrelated `pi`, or require a root installation.
 
-The installer TUI runs the portable direct worker, so it first probes the delegated systemd unit every later launch uses. When that probe fails (for example no `XDG_RUNTIME_DIR=/run/user/UID` or no user manager), the install is refused **before any change**: no target, launcher or registry entry is created. A published installation is recorded in `~/.gentle-ai/shell-installs.json` (0600) for Manage. That directory may be gentle-ai's usual `0755` state directory, but it must be owned by you, not a symlink, and not writable by group or others. If the installation cannot be recorded, the completion output says so; the installation itself is kept.
+The installer TUI runs the portable direct worker, so it first probes the delegated systemd unit every later launch uses. When that probe fails (for example no `XDG_RUNTIME_DIR=/run/user/UID` or no user manager), the install is refused **before any change**: no target, launcher or registry entry is created. The refusal names the condition that failed and how to fix it:
+
+| Refusal names | Fix |
+| --- | --- |
+| `XDG_RUNTIME_DIR is unset` or `XDG_RUNTIME_DIR is "<value>", expected "/run/user/UID"` | Log in as this user through a systemd session (desktop, console or ssh with pam_systemd). A `su` or `sudo` shell keeps another user's value. |
+| `/run/user/UID/bus does not exist` (or is not a socket, or not owned by you) | Start the user manager: log in through a systemd session or run `loginctl enable-linger $USER`. On WSL, set `[boot] systemd=true` in `/etc/wsl.conf` and run `wsl --shutdown`. |
+| `version >=254 required: found "249"` | Use a distribution that ships systemd 254 or newer (for example Ubuntu 24.04 or Debian 13). |
+
+A published installation is recorded in `~/.gentle-ai/shell-installs.json` (0600) for Manage. That directory may be gentle-ai's usual `0755` state directory, but it must be owned by you, not a symlink, and not writable by group or others. If the installation cannot be recorded, the completion output says so; the installation itself is kept.
+
+Reconfiguring or updating an installation moves the previous tree aside to `TARGET.replaced-<UTC timestamp>`. The installer never deletes these backups on Linux or macOS; remove the ones you no longer need yourself.
+
+On the Stable SDK channel, gentle-pi is installed at the newest release of the reviewed supplier list, and every update check compares the installed version against that list live — a newly reviewed release needs no gentle-ai rebuild. See [the Stable trust boundary](gentle-shell-stable-trust-boundary.md) for which authority admits supplier code and what an attacker would need.
+
+## Persistent memory (Engram)
+
+Separate provisions Engram from the gentle-pi it installs, never from a second version list. The `gentle-engram` companion joins the verified npm composition at that gentle-pi's exact pin and is declared in the private agent's `settings.json` exactly as bundled Gentle Shell declares it (`npm:gentle-engram@<version>`). The SHA-256-pinned Engram core is published to `AGENT/bin/engram` (mode `0700`). Memory is shared like the bundled install: a launch reuses a verified Engram server on `127.0.0.1:7437`, or starts one on your real `~/.engram` store, so every agent sees the same memory. If a piece is missing or cannot be verified, the install still succeeds and Shell runs without memory. Engram memory comes with the Stable channel's Separate install; a Main preview install runs without it until its frozen composition includes the companion. Shared and "On my existing Pi" get nothing new: no `gentle-engram` package, no `pi-engram` command, no Engram core and no settings change, so they keep their existing memory setup.
+
+### How each launch decides memory
+
+A Separate installation shares your global Engram memory, the same way the bundled Gentle Shell and your other agents do. Each launch decides memory once, in the entry process before the bounded systemd unit starts, and never fails the launch because memory is unavailable:
+
+- **Version and help runs never probe or start a server**: a launch with `--version`, `-v`, `--help` or `-h` runs with `ENGRAM_STARTUP_POLICY=disabled` and no notice, as in the bundled Gentle Shell.
+- **You already chose Engram settings.** If your environment sets `ENGRAM_BIN`, `ENGRAM_URL`, `ENGRAM_DATA_DIR`, `ENGRAM_PORT`, `ENGRAM_SOCKET`, `ENGRAM_DATABASE_URL` or `ENGRAM_SERVER_MODE` (or an `ENGRAM_STARTUP_POLICY` other than `allow`), those exact values are passed to the session unchanged, nothing is probed or started, and memory runs disabled for that launch, as in the bundled Gentle Shell. An explicit `ENGRAM_BIN` or `ENGRAM_URL` is never replaced; without your own `ENGRAM_BIN`, the session gets the installation's verified core instead of any `engram` on `PATH`.
+- **Credentials never cross the unit's command line.** The bounded unit receives its environment on the `systemd-run` command line, which other local processes can read. So on Linux `ENGRAM_DATABASE_URL`, or an `ENGRAM_URL` with credentials (or one that does not parse), is not passed. That launch starts with memory disabled and a notice instead.
+- **The root-risk launch never starts a shared server.** A launch as root runs in a system unit that receives no shared-memory decision, so a Separate session there starts with memory disabled (`ENGRAM_STARTUP_POLICY=disabled`) instead of running an unverified `engram` from `PATH`.
+- **Native PNPM trees run without memory.** A Separate launch through a native PNPM tree always starts with memory disabled.
+- **A verified server is running.** A server on `127.0.0.1:7437` whose `/compatibility` answer proves a startup-verified store is reused through `ENGRAM_URL=http://127.0.0.1:7437`.
+- **Nothing is listening.** The installation's verified Engram core (`AGENT/bin/engram`) starts `engram serve` in its own session outside the unit, with your real home, so the store is your usual `~/.engram`. This store is the only thing a Separate installation writes outside its own folder; the server keeps running after the session ends, like any shared Engram server.
+- **Anything else disables memory for that launch.** A listener that does not prove compatibility, a store migrated by a newer Engram than the installation's core, a missing core, or a server that does not report ready within about 10 seconds starts nothing. The session starts with `ENGRAM_STARTUP_POLICY=disabled` and a one-line notice explaining why. Gentle Shell never stops or replaces a server already listening on `127.0.0.1:7437`, and rechecks on every launch.
+
+Shared and agent installations keep their existing memory setup; this decision applies to Separate only. Apart from your own Engram selections, your `PATH`, tokens and other settings are never passed to the session or the server.
 
 ## Shared settings: preview before confirming
 
@@ -122,6 +154,22 @@ If TARGET was already removed, this recovery command cannot reconstruct its lost
 Without an intact recovery snapshot, do not reinstall into the damaged target. Keep the previous target, agent configuration/history and evidence; inspect and confirm a **different, empty TARGET** using the Separate commands above, then use its bindings.
 
 There is no automatic migration. Review user-authored data before manual transfer; **do not copy managed `npmCommand`, package registrations or runtime files** from the damaged installation. A valid saved upgrade snapshot can instead use the recovery route.
+
+## Downloads on slow or flaky networks
+
+The pinned fd, ripgrep and CodeGraph archives have no whole-download deadline. A transfer fails only when it receives no data for 60 seconds, or after a 30-minute ceiling. Connection resets, timeouts, temporary DNS errors and HTTP 5xx or 429 responses are retried up to three attempts with backoff; the pinned Node archive gets the same retries. Other HTTP errors and any size or SHA-256 mismatch fail at once. fd and ripgrep redirects are accepted to any HTTPS host under `githubusercontent.com`; the pinned SHA-256 and size remain the integrity check.
+
+## Unit limits
+
+Each launch runs in a transient user unit with an exact budget. The default is 4 CPUs, 8 GiB memory, no swap and 512 tasks. Builds, test suites or emulators started by the agent share that budget, so raise it when they are slow or killed by the memory limit:
+
+```bash
+gentle-ai shell limits                                   # show the current budget
+gentle-ai shell limits --cpus 6 --memory 12G --swap 8G --tasks 2048
+gentle-ai shell limits --reset                           # back to the defaults
+```
+
+The setting is per user (`~/.gentle-ai/shell-limits.json`) and applies from the next launch. Flags left out keep their value. Values must be finite: 1 CPU up to the host count, 1G to 1T memory, up to 1T swap, 512 to 65536 tasks. Sizes are rounded down to a whole MiB, because the kernel stores memory limits in pages. Native installs keep their slice at the defaults, so the setting applies to the Separate unit. The unit is created with these values and the inner leaf check verifies them exactly, so an edited or invalid setting refuses the launch instead of running unbounded.
 
 ## Safety limits
 

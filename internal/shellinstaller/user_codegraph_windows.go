@@ -50,7 +50,30 @@ var userWindowsCodeGraphSources = []struct {
 	},
 }
 
-func userWindowsCodeGraphProvision(ctx context.Context, root string, profile *UserExperience) error {
+// userWindowsCodeGraphAcquire fills the stage's CodeGraph runtime. A scoped
+// update reuses the installed library: the component-reuse phase already
+// copied it without its generated command (userWindowsReuseCodeGraphTree), so
+// only the bin\codegraph.cmd launcher must be regenerated here. Anything else
+// downloads and extracts the pinned packages. The launcher is written with an
+// exclusive create: a reused copy carried into the stage would fail it with
+// "file exists" (issue #5847), which is why no reuse path may copy bin.
+//
+// The download leg forwards req.Destination into provisioning: the optional
+// download cache must see the installation destination so it can decline a
+// cache path that overlaps it. Dropping it here would let
+// %LOCALAPPDATA%\gentle-shell recreate the destination and abort publication
+// for a CodeGraph-enabled fresh install.
+func userWindowsCodeGraphAcquire(ctx context.Context, stage string, req UserInstallRequest, scope userInstallScope) error {
+	if scope.reused[UserComponentCodeGraph] && req.Experience != nil && req.Experience.CodeGraph == "on" {
+		return userWindowsCodeGraphCommand(ctx, stage)
+	}
+	return userWindowsCodeGraphProvision(ctx, stage, req.Destination, req.Experience)
+}
+
+// userWindowsCodeGraphProvision acquires and unpacks the agreed CodeGraph
+// archives into the private stage. The installation destination is carried only
+// so the optional download cache can refuse an overlapping path.
+func userWindowsCodeGraphProvision(ctx context.Context, root, destination string, profile *UserExperience) error {
 	if profile == nil || profile.CodeGraph != "on" {
 		return nil
 	}
@@ -67,7 +90,7 @@ func userWindowsCodeGraphProvision(ctx context.Context, root string, profile *Us
 			Prefix: "", Bound: 64 << 20, Size: source.size,
 		}
 		fmt.Fprintf(os.Stderr, "Windows install phase: codegraph-download %s\n", source.name)
-		data, err := userWindowsAcquire(ctx, artifact, filepath.Join(archives, source.archive))
+		data, err := userWindowsAcquire(ctx, artifact, filepath.Join(archives, source.archive), destination)
 		if err != nil {
 			return err
 		}
@@ -75,7 +98,10 @@ func userWindowsCodeGraphProvision(ctx context.Context, root string, profile *Us
 		if err := userWindowsCodeGraphExtract(ctx, root, source, data); err != nil {
 			return err
 		}
-		if err := os.Remove(filepath.Join(archives, source.archive)); err != nil {
+		// An antivirus scan of the freshly written archive can hold it for a
+		// moment; retry it. A leftover archive is not tolerated: the stage is
+		// published as the installation and its inventory bounds the archives.
+		if err := userWindowsRemoveBusy(root, filepath.Join(archives, source.archive)); err != nil {
 			return err
 		}
 	}

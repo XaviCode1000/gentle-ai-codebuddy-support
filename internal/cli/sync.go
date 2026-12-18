@@ -17,32 +17,32 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gentleman-programming/gentle-ai/v4/internal/agents"
-	opencodeagent "github.com/gentleman-programming/gentle-ai/v4/internal/agents/opencode"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/backup"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/agentguidance"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/communitytool"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/engram"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/filemerge"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/gga"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/mcp"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodedefault"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencodeplugin"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/opencoderuntimeplugins"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/permissions"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/persona"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/reviewassets"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/skills"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/telemetryruntime"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/components/theme"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/model"
-	opencodeactivation "github.com/gentleman-programming/gentle-ai/v4/internal/opencode"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/pipeline"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/planner"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/state"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/system"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/telemetry"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/verify"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
+	opencodeagent "github.com/gentleman-programming/gentle-ai/v5/internal/agents/opencode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/backup"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/agentguidance"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/communitytool"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/engram"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/filemerge"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/gga"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/mcp"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodedefault"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencodeplugin"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/opencoderuntimeplugins"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/permissions"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/persona"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/reviewassets"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/skills"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/telemetryruntime"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/components/theme"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
+	opencodeactivation "github.com/gentleman-programming/gentle-ai/v5/internal/opencode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/pipeline"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/planner"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/state"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/system"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/telemetry"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/verify"
 )
 
 // SyncFlags holds parsed CLI flags for the sync command.
@@ -262,11 +262,22 @@ FLAGS
                                      auto inherits managed on/off, unsupported/unknown stays foreground, off removes only owned launchers
   --pi-background-subagents=auto|on|off
                                      Project the resolved Pi background-subagent policy for gentle-pi; env: GENTLE_AI_PI_BACKGROUND_SUBAGENTS
-                                     auto inherits managed on/off and never enables by itself; only managed policy files are ever overwritten
+                                     auto inherits a saved on/off; with none saved, gentle-pi's default (on) applies and no file is written
+                                     a saved off from before the default became on switches to on once; a later explicit off sticks
+                                     only managed policy files are ever overwritten
   --codebuddy-background-subagents=on|off
                                      Add or remove the managed background-delegation policy in the CodeBuddy orchestrator agent; env: GENTLE_AI_CODEBUDDY_BACKGROUND_SUBAGENTS
   --dry-run                          Preview plan without executing
   --help, -h                         Show this help
+
+PI ENGRAM
+  If the local Engram core lacks instance-id, sync keeps the managed files
+  but exits with a verification error. Upgrade the named core before retrying.
+
+OPENCODE REFERENCES
+  Prompt files still referenced by remaining settings entries are kept.
+  Missing {file:...} targets fail sync and roll back managed changes.
+  Restore the named file or correct its reference, then rerun sync.
 `)
 }
 
@@ -470,6 +481,7 @@ type syncRuntime struct {
 	changedFiles         []string // accumulates candidate paths reported by component injectors
 	skippedActions       []string // workspace-scope skips of global-only operations, surfaced as manual actions
 	skippedParts         []SyncSkippedAgent
+	piCodeGraphActions   []string // pending reasons the Pi CodeGraph step reports, surfaced as manual actions
 	backgroundPolicy     bool
 	backgroundActivation *opencodeactivation.ActivationPlan
 	runtimeReady         bool
@@ -563,7 +575,7 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 		}}, prepare...)
 	}
 	apply := []pipeline.Step{
-		rollbackRestoreStep{id: "apply:rollback-restore", state: r.state, homeDir: r.homeDir, workspaceDir: r.workspaceDir, telemetryConfigDir: telemetryDir},
+		rollbackRestoreStep{id: "apply:rollback-restore", state: r.state, homeDir: r.homeDir, workspaceDir: r.workspaceDir, telemetryConfigDir: telemetryDir, codexHomeDir: codexRollbackRoot(r.homeDir, r.agentIDs)},
 	}
 	if telemetryDir != "" {
 		apply = append(apply, openCodeTelemetryStep{id: "sync:opencode:telemetry-runtime", configDir: telemetryDir, changedFiles: &r.changedFiles, state: r.state})
@@ -574,6 +586,8 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 	if r.piBackgroundProjection != nil {
 		apply = append(apply, piBackgroundProjectionStep{id: "sync:pi:background-projection", plan: r.piBackgroundProjection})
 	}
+	// Before every prompt writer.
+	apply = append(apply, geminiLegacyRootSteps("sync:agent:gemini-legacy-root", r.homeDir, r.workspaceDir, r.scope, r.agentIDs, &r.changedFiles)...)
 
 	for _, component := range installOrderedComponents(r.selection.Components) {
 		apply = append(apply, componentSyncStep{
@@ -620,7 +634,7 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 	// implementation route (issue #1794). It runs after the components so their
 	// managed assets are in place before guidance is merged.
 	for _, agent := range r.agentIDs {
-		if r.scope == ScopeWorkspace && workspaceRoutingGuidanceGlobalOnly(agent) {
+		if r.scope == ScopeWorkspace && skipWorkspaceRoutingGuidance(agent) {
 			// The routing guidance step couples prompt guidance with
 			// home-level state mutation for these agents (global orchestrator
 			// settings, hook installation, Pi prompt retirement). A workspace
@@ -633,9 +647,12 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 			codexPhaseModels:    r.selection.CodexPhaseModelAssignments,
 			codexEfforts:        r.selection.CodexModelAssignments,
 			codexCarrils:        r.selection.CodexCarrilModelAssignments,
+			claudeModels:        r.selection.ClaudeModelAssignments,
+			claudePhases:        r.selection.ClaudePhaseAssignments,
 			backgroundPolicy:    r.backgroundPolicy,
 			codebuddyBackground: r.codebuddyBackground,
 			legacySDD:           false,
+			promptOnly:          r.scope == ScopeWorkspace && agent == model.AgentClaudeCode,
 			id:                  "sync:agent-guidance:" + string(agent),
 			agent:               agent,
 			homeDir:             r.homeDir,
@@ -692,8 +709,12 @@ func (r *syncRuntime) stagePlan() pipeline.StagePlan {
 			changedFiles:       &r.changedFiles,
 			guidanceBeforeSync: communitytool.HasAnyCodeGraphGuidance(r.homeDir),
 		})
-		apply = append(apply, piCodeGraphSyncStep{id: "sync:community-tool:pi-codegraph", homeDir: r.homeDir, workspaceDir: r.workspaceDir, changedFiles: &r.changedFiles})
+		apply = append(apply, piCodeGraphSyncStep{id: "sync:community-tool:pi-codegraph", homeDir: r.homeDir, workspaceDir: r.workspaceDir, changedFiles: &r.changedFiles, manualActions: &r.piCodeGraphActions})
 	}
+
+	// After every prompt writer, including CodeGraph guidance.
+	apply = append(apply, geminiModulesSteps("sync:agent:gemini-modules", r.homeDir, r.workspaceDir, r.scope, r.agentIDs, &r.changedFiles)...)
+	apply = append(apply, antigravityRulesSteps("sync:agent:antigravity-rules", r.homeDir, r.workspaceDir, r.scope, r.agentIDs, &r.changedFiles)...)
 
 	return pipeline.StagePlan{Prepare: prepare, Apply: apply}
 }
@@ -733,6 +754,9 @@ func syncBackupTargetsScoped(homeDir, workspaceDir string, scope InstallScope, s
 			}
 		}
 		if component == model.ComponentEngram {
+			for _, path := range antigravityLegacyEngramPluginPaths(homeDir, workspaceDir, scope, componentAdapters) {
+				paths[path] = struct{}{}
+			}
 			for _, adapter := range componentAdapters {
 				if adapter.Agent() == model.AgentClaudeCode {
 					// Scope the declared engram MCP target like the sync step
@@ -791,7 +815,7 @@ func syncBackupTargetsScoped(homeDir, workspaceDir string, scope InstallScope, s
 	// routing step mutates home-level state are skipped under ScopeWorkspace,
 	// exactly like the guidance step skips them.
 	for _, adapter := range adapters {
-		if workspace && workspaceRoutingGuidanceGlobalOnly(adapter.Agent()) {
+		if workspace && skipWorkspaceRoutingGuidance(adapter.Agent()) {
 			continue
 		}
 		if path := agentguidance.StrictTDDPath(routingGuidanceDir(homeDir, workspaceDir, scope, adapter), adapter.Agent()); path != "" {
@@ -802,7 +826,7 @@ func syncBackupTargetsScoped(homeDir, workspaceDir string, scope InstallScope, s
 	if workspace {
 		guidanceAdapters = nil
 		for _, adapter := range adapters {
-			if workspaceRoutingGuidanceGlobalOnly(adapter.Agent()) {
+			if skipWorkspaceRoutingGuidance(adapter.Agent()) {
 				continue
 			}
 			guidanceAdapters = append(guidanceAdapters, adapter)
@@ -825,8 +849,8 @@ func syncBackupTargetsScoped(homeDir, workspaceDir string, scope InstallScope, s
 	for _, adapter := range guidanceAdapters {
 		// The routing step installs the retained review/telemetry and
 		// skill-registry hooks into the home Claude settings, whatever
-		// optional components were selected.
-		if adapter.Agent() == model.AgentClaudeCode {
+		// optional components were selected. A workspace sync installs none.
+		if adapter.Agent() == model.AgentClaudeCode && !workspace {
 			if path := adapter.SettingsPath(homeDir); path != "" {
 				paths[path] = struct{}{}
 			}
@@ -897,6 +921,12 @@ func syncBackupTargetsScoped(homeDir, workspaceDir string, scope InstallScope, s
 		for _, path := range communitytool.PiCodeGraphPaths(homeDir, workspaceDir) {
 			paths[path] = struct{}{}
 		}
+	}
+	for _, path := range antigravityRulesBackupPaths(homeDir, workspaceDir, scope, selection.Agents) {
+		paths[path] = struct{}{}
+	}
+	for _, path := range geminiModulesBackupPaths(homeDir, workspaceDir, scope, selection.Agents) {
+		paths[path] = struct{}{}
 	}
 	if !workspace && containsAgent(selection.Agents, model.AgentOpenCode) {
 		for _, path := range opencodeactivation.LauncherPaths(homeDir, runtime.GOOS) {
@@ -1018,6 +1048,11 @@ func workspaceRoutingGuidanceGlobalOnly(agent model.AgentID) bool {
 		return true
 	}
 	return false
+}
+
+// Workspace sync refreshes Claude's project prompt without reinstalling hooks.
+func skipWorkspaceRoutingGuidance(agent model.AgentID) bool {
+	return agent != model.AgentClaudeCode && workspaceRoutingGuidanceGlobalOnly(agent)
 }
 
 // workspaceScopedAdapters drops the adapters whose sync writes for the
@@ -1272,6 +1307,7 @@ type codeGraphGuidanceSyncStep struct {
 type piCodeGraphSyncStep struct {
 	id, homeDir, workspaceDir string
 	changedFiles              *[]string
+	manualActions             *[]string
 }
 
 // openCodePluginSyncStep converges managed OpenCode-compatible plugins
@@ -1333,6 +1369,12 @@ func (s piCodeGraphSyncStep) Run() error {
 	}
 	if configured && result.Changed && s.changedFiles != nil {
 		*s.changedFiles = append(*s.changedFiles, result.Files...)
+	}
+	// A pending probe leaves the configuration preserved and non-fatal, so this
+	// action is the only thing that tells the user why nothing was verified and
+	// what to retry. Dropping it turns a non-fatal outcome into a silent one.
+	if configured && s.manualActions != nil {
+		*s.manualActions = append(*s.manualActions, result.ManualActions...)
 	}
 	return nil
 }
@@ -2023,7 +2065,7 @@ func runSyncWithSelectionScopeAfterSkip(homeDir string, selection model.Selectio
 			return SyncResult{Agents: selection.Agents, Selection: selection, Background: background}, fmt.Errorf("prepare OpenCode background activation: %w", err)
 		}
 	}
-	piBackground, err := resolvePiBackgroundCLI(false, "", persistedState)
+	piBackground, err := resolvePiBackgroundCLI(homeDir, scope == ScopeGlobal && containsAgent(selection.Agents, model.AgentPi), false, "", persistedState)
 	if err != nil {
 		return SyncResult{Agents: selection.Agents, Selection: selection, Background: background}, err
 	}
@@ -2120,6 +2162,7 @@ func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope 
 	result.ManualActions = append(result.ManualActions, rt.state.retiredSDDActions...)
 	result.ManualActions = append(result.ManualActions, rt.skippedActions...)
 	result.SkippedAgents = append(result.SkippedAgents, rt.skippedParts...)
+	result.ManualActions = append(result.ManualActions, rt.piCodeGraphActions...)
 	if scope == ScopeGlobal && containsAgent(agentIDs, model.AgentPi) {
 		warning, inspectErr := inspectPiMCP(homeDir)
 		if inspectErr != nil {
@@ -2156,7 +2199,21 @@ func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope 
 
 	// Post-apply verification reuses the same component paths as install.
 	result.Verify = runPostSyncVerificationWithState(homeDir, rt.workspaceDir, scope, selection, rt.state)
-	configChecks := verify.RunChecks(context.Background(), openCodeConfigChecks(homeDir, rt.workspaceDir, agentIDs))
+	configCheckList := openCodeConfigChecks(homeDir, rt.workspaceDir, agentIDs)
+	for _, target := range retiredOpenCodeSDDTargets(homeDir, rt.workspaceDir, scope, agentIDs) {
+		if target.agent != model.AgentOpenCode {
+			continue
+		}
+		for _, settingsPath := range target.settingsPaths() {
+			configCheckList = append(configCheckList, verify.Check{
+				ID: "verify:opencode:file-references:" + settingsPath, Description: "OpenCode file references exist",
+				Run: func(context.Context) error {
+					return opencodeactivation.ValidateSettingsFileReferences(settingsPath, homeDir)
+				},
+			})
+		}
+	}
+	configChecks := verify.RunChecks(context.Background(), configCheckList)
 	result.Verify = verify.BuildReport(append(result.Verify.Checks, configChecks...))
 	result.Verify = withFailedSyncVerificationNote(result.Verify)
 	result.BackgroundPolicyEnabled = rt.runtimeReady && background.Effective == model.OpenCodeBackgroundOn
@@ -2165,13 +2222,12 @@ func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope 
 		result.Background.Activation = background.Activation
 	}
 	result.Verify = withOpenCodeBackgroundPending(result.Verify, background, rt.runtimeReady, agentIDs)
+	var verificationErr error
 	if !result.Verify.Ready {
-		verificationErr := fmt.Errorf("post-sync verification failed:\n%s", verify.RenderReport(result.Verify))
-		rollback := orchestrator.Rollback(result.Execution)
-		if rollback.Err != nil {
-			verificationErr = errors.Join(verificationErr, rollback.Err)
+		verificationErr = fmt.Errorf("post-sync verification failed:\n%s", verify.RenderReport(result.Verify))
+		if result.Verify.RollbackRequired {
+			return result, rollbackPostApplyError(orchestrator, result.Execution, verificationErr)
 		}
-		return result, verificationErr
 	}
 	writer, err := deriveManagedAssetWriter()
 	if err != nil {
@@ -2195,7 +2251,7 @@ func runSyncWithSelectionScope(homeDir string, selection model.Selection, scope 
 		}
 	}
 
-	return result, nil
+	return result, verificationErr
 }
 
 func persistSyncManagedAssetStateWithBackground(homeDir string, selection model.Selection, writer string, background model.OpenCodeBackgroundIntent, piBackground model.PiBackgroundIntent) error {
@@ -2230,10 +2286,7 @@ func persistSyncManagedAssetStateWithBackground(homeDir string, selection model.
 			latest.BackgroundIntent = background
 			shouldWrite = true
 		}
-		if piBackground != "" && latest.PiBackgroundIntent != piBackground {
-			latest.PiBackgroundIntent = piBackground
-			shouldWrite = true
-		}
+		latest.RecordPiBackground(piBackground)
 		now := time.Now().UTC()
 		latest.LastSyncedAt = &now
 		shouldWrite = true
@@ -2294,7 +2347,7 @@ func RunSync(args []string) (SyncResult, error) {
 	if err != nil {
 		return SyncResult{Agents: agentIDs, Selection: selection}, err
 	}
-	piBackground, err := resolvePiBackgroundCLI(flags.PiBackgroundSubagentsSet, flags.PiBackgroundSubagents, persistedState)
+	piBackground, err := resolvePiBackgroundCLI(homeDir, scope == ScopeGlobal && containsAgent(agentIDs, model.AgentPi), flags.PiBackgroundSubagentsSet, flags.PiBackgroundSubagents, persistedState)
 	if err != nil {
 		return SyncResult{Agents: agentIDs, Selection: selection}, err
 	}
@@ -2340,6 +2393,9 @@ func RunSync(args []string) (SyncResult, error) {
 			m[k] = model.KiroModelAlias(v)
 		}
 		selection.KiroModelAssignments = m
+	}
+	if len(selection.AntigravityModelAssignments) == 0 {
+		selection.AntigravityModelAssignments = model.AntigravityModelTiersFromStrings(persistedState.AntigravityModelAssignments)
 	}
 	if len(selection.ModelAssignments) == 0 && len(persistedState.ModelAssignments) > 0 {
 		workspaceDir, _ := os.Getwd()
@@ -2840,5 +2896,6 @@ func runPostSyncVerificationWithState(homeDir, workspaceDir string, scope Instal
 		}
 	}
 
-	return verify.BuildReport(verify.RunChecks(context.Background(), checks))
+	results := verify.RunChecks(context.Background(), checks)
+	return verify.BuildReport(withPiEngramCompatibility(results, selection.Agents, selection.Components))
 }

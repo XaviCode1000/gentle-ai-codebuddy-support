@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/gentleman-programming/gentle-ai/v4/internal/tui/styles"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/tui/styles"
 )
 
 // ShellBloomFrames is the number of rose-opening frames on success.
@@ -64,6 +64,34 @@ func shellFailedSteps(steps []ShellInstallStep) []ShellInstallStep {
 }
 
 func RenderShellInstall(steps []ShellInstallStep, failure string, done bool, frame, bloom int, destinationPublished, fallbackAvailable bool, mode, launchCommand string, width, height int) string {
+	return renderShellInstall(steps, failure, done, frame, bloom, destinationPublished, fallbackAvailable, mode, launchCommand, "", width, height)
+}
+
+// RenderShellUpdateNotice fits the restart choice or result on its reserved line.
+func RenderShellUpdateNotice(notice string, width int) string {
+	return styles.HelpStyle.MaxWidth(width).MaxHeight(1).Render(notice)
+}
+
+// RenderShellUpdateBusy keeps the way out above a potentially long PID list.
+func RenderShellUpdateBusy(reason string, width, height int) string {
+	lines := []string{
+		styles.TitleStyle.Render("Update paused  •  Enter: recheck  •  Esc: cancel"),
+		"Save your work and close the listed programs normally.",
+		"Run the installer from a terminal outside Gentle Shell and its folder.",
+		"",
+	}
+	lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(reason), "\n")...)
+	return finishShellLines(lines, width, height)
+}
+
+// RenderShellInstallRunning renders a running installation with an optional
+// notice: the cancel question, a cancel in progress, or why publication
+// cannot be cancelled.
+func RenderShellInstallRunning(steps []ShellInstallStep, frame int, notice string, width, height int) string {
+	return renderShellInstall(steps, "", false, frame, 0, false, false, "", "", notice, width, height)
+}
+
+func renderShellInstall(steps []ShellInstallStep, failure string, done bool, frame, bloom int, destinationPublished, fallbackAvailable bool, mode, launchCommand, notice string, width, height int) string {
 	if width <= 0 || height <= 0 {
 		return ""
 	}
@@ -171,6 +199,9 @@ func RenderShellInstall(steps []ShellInstallStep, failure string, done bool, fra
 	}
 	if current != "" {
 		lines = append(lines, styles.TitleStyle.Render("CURRENT TASK"), "  "+current, "")
+	}
+	if notice != "" {
+		lines = append(lines, styles.WarningStyle.Render(notice), "")
 	}
 	lines = append(lines, styles.HelpStyle.Render("The worker is running; do not close the terminal"))
 	return finishShellLines(lines, width, height)

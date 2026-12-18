@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	assets "github.com/gentleman-programming/gentle-ai/v4/scripts"
+	assets "github.com/gentleman-programming/gentle-ai/v5/scripts"
 )
 
 // Component version pins. Every installer build pins exactly one version of
@@ -45,6 +45,35 @@ func userSDKLockSHA() (string, error) {
 		return "", fmt.Errorf("embedded modern package lock is absent")
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(lock)), nil
+}
+
+// userFrozenLockGentlePiVersion parses the exact gentle-pi version the
+// embedded modern lock installs. The Stable SDK is provisioned from the
+// selected reviewed list's newest release (T4), so this is no longer the
+// update target; it remains the installed version of record for component
+// updates that reuse the SDK of a manifest predating the recorded version.
+func userFrozenLockGentlePiVersion() (string, error) {
+	files, err := userReadUserAssets()
+	if err != nil {
+		return "", err
+	}
+	lock, ok := files["user-locks/modern/package-lock.json"]
+	if !ok {
+		return "", fmt.Errorf("embedded modern package lock is absent")
+	}
+	var record struct {
+		Packages map[string]struct {
+			Version string `json:"version"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(lock, &record); err != nil {
+		return "", err
+	}
+	version := record.Packages["node_modules/gentle-pi"].Version
+	if !userReviewedListSemver(version) {
+		return "", fmt.Errorf("embedded modern package lock pins no exact gentle-pi version")
+	}
+	return version, nil
 }
 
 // userToolsPinSHA digests the pinned fd/rg sources of this build. The bound

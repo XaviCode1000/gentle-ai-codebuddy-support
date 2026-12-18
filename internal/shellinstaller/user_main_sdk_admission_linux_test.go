@@ -67,9 +67,19 @@ func TestUserMainSDKPreviewAdmission(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatal(err, string(output))
 	}
+	// The frozen fixture tarball is a listed reviewed release: its supplier
+	// files must match the list entry for the fixture's own version.
+	list, _, listErr := userEmbeddedReviewedList()
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	installerSHA, resolverSHA, pinsErr := userStableSupplierPins(list, pin.Version)
+	if pinsErr != nil {
+		t.Fatal(pinsErr)
+	}
 	for name, expected := range map[string]string{
-		"scripts/gentle-ai-installer.mjs": userInstallerSHA,
-		"runtime/gentle-ai-binary.mjs":    privateNativeResolverSHA,
+		"scripts/gentle-ai-installer.mjs": installerSHA,
+		"runtime/gentle-ai-binary.mjs":    resolverSHA,
 	} {
 		bytes, err := os.ReadFile(filepath.Join(stock, name))
 		if err != nil {

@@ -8,7 +8,37 @@ import (
 	"strings"
 )
 
+// jsonBOM is the UTF-8 byte order mark some editors write before a JSON
+// document. It is encoding metadata, not content: parsers ignore it and
+// writers keep it when the user's file already had one.
+var jsonBOM = []byte("\xEF\xBB\xBF")
+
+// splitJSONBOM separates a leading UTF-8 BOM from the document body.
+func splitJSONBOM(raw []byte) (bom, body []byte) {
+	if bytes.HasPrefix(raw, jsonBOM) {
+		return jsonBOM, raw[len(jsonBOM):]
+	}
+	return nil, raw
+}
+
+// withJSONBOMOf prefixes out with the BOM of base, when base has one.
+func withJSONBOMOf(base, out []byte) []byte {
+	if bom, _ := splitJSONBOM(base); bom != nil {
+		return append(append([]byte{}, bom...), out...)
+	}
+	return out
+}
+
 func MergeJSONObjects(baseJSON []byte, overlayJSON []byte) ([]byte, error) {
+	merged, err := mergeJSONObjects(baseJSON, overlayJSON)
+	if err != nil {
+		return nil, err
+	}
+	return withJSONBOMOf(baseJSON, merged), nil
+}
+
+func mergeJSONObjects(baseJSON []byte, overlayJSON []byte) ([]byte, error) {
+	_, baseJSON = splitJSONBOM(baseJSON)
 	base, err := unmarshalJSONObject(baseJSON)
 	if err != nil {
 		// Real user machines may have a malformed or non-JSON mcp.json (e.g. a file
@@ -53,8 +83,21 @@ func MergeJSONObjectsForPath(path string, baseJSON []byte, overlayJSON []byte) (
 // spellings of touched keys and comments inside touched values, all of which
 // the map-based rewrite would silently collapse or discard.
 func MergeOpenCodeJSONCObjects(baseJSON []byte, overlayJSON []byte) ([]byte, error) {
+	_, body := splitJSONBOM(baseJSON)
+	merged, err := mergeOpenCodeJSONCObjects(body, overlayJSON)
+	if err != nil {
+		if merged != nil {
+			// Refusals return the unchanged base document.
+			merged = baseJSON
+		}
+		return merged, err
+	}
+	return withJSONBOMOf(baseJSON, merged), nil
+}
+
+func mergeOpenCodeJSONCObjects(baseJSON []byte, overlayJSON []byte) ([]byte, error) {
 	if len(bytes.TrimSpace(baseJSON)) == 0 {
-		return MergeJSONObjects(baseJSON, overlayJSON)
+		return mergeJSONObjects(baseJSON, overlayJSON)
 	}
 	if err := RejectDuplicateJSONKeys(baseJSON); err != nil {
 		return baseJSON, fmt.Errorf("refuse to merge JSONC settings; resolve duplicate keys and retry: %w", err)
@@ -106,8 +149,9 @@ func MarshalJSONPreservingPermissions(base []byte, value any) ([]byte, error) {
 }
 
 // MergeJSONDefaultsForPath fills missing values without overriding user policy.
-// New rules precede existing rules, except an initial catch-all allow remains
-// the fallback before new defaults. Existing rule order and scalar values win.
+// New rules precede existing rules, except that an existing catch-all allow
+// stays in place as the fallback and new defaults follow it. Existing rule
+// order and scalar values win.
 func MergeJSONDefaultsForPath(path string, baseJSON, defaultsJSON []byte) ([]byte, error) {
 	return mergeJSONDefaultsForPath(path, baseJSON, defaultsJSON, false)
 }
@@ -120,6 +164,15 @@ func MergeOpenCodeJSONDefaultsForPath(path string, baseJSON, defaultsJSON []byte
 }
 
 func mergeJSONDefaultsForPath(path string, baseJSON, defaultsJSON []byte, openCode bool) ([]byte, error) {
+	_, body := splitJSONBOM(baseJSON)
+	merged, err := mergeJSONDefaultsForPathBody(path, body, defaultsJSON, openCode)
+	if err != nil {
+		return nil, err
+	}
+	return withJSONBOMOf(baseJSON, merged), nil
+}
+
+func mergeJSONDefaultsForPathBody(path string, baseJSON, defaultsJSON []byte, openCode bool) ([]byte, error) {
 	if openCode {
 		if err := RejectDuplicateJSONKeys(baseJSON); err != nil {
 			return nil, fmt.Errorf("refuse defaults over settings; resolve duplicate keys and retry: %w", err)
@@ -188,12 +241,30 @@ func marshalPermissionOrder(base []byte, value any, ordered bool) ([]byte, error
 		}
 	}
 	sort.Strings(added)
+	// Permission rules resolve last-match-wins, so an added catch-all "*" must
+	// precede every added rule: keys starting with a quote or another byte below
+	// '*' would otherwise sort ahead of it and be overridden by it.
+	if ordered {
+		for i, key := range added {
+			if key == "*" {
+				added = append([]string{"*"}, append(added[:i:i], added[i+1:]...)...)
+				break
+			}
+		}
+	}
 	keys := append(append([]string{}, existing...), added...)
 	// Newly introduced rules must not override existing custom rules.
 	if ordered {
 		keys = append(append([]string{}, added...), existing...)
-		if len(existing) > 0 && existing[0] == "*" && string(raw["*"]) == `"allow"` {
-			keys = append([]string{"*"}, append(added, existing[1:]...)...)
+		// An existing catch-all allow would override every added rule placed
+		// before it, wherever the user put it. Insert the added rules right after
+		// it and keep every user rule in place: rules before the catch-all were
+		// already overridden by it, and rules after it still win.
+		for i, key := range existing {
+			if key == "*" && string(raw["*"]) == `"allow"` {
+				keys = append(append(append([]string{}, existing[:i+1]...), added...), existing[i+1:]...)
+				break
+			}
 		}
 	}
 	var compact bytes.Buffer
@@ -220,6 +291,7 @@ func marshalPermissionOrder(base []byte, value any, ordered bool) ([]byte, error
 }
 
 func unmarshalJSONObject(raw []byte) (map[string]any, error) {
+	_, raw = splitJSONBOM(raw)
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return map[string]any{}, nil
 	}
@@ -265,6 +337,7 @@ func RejectDuplicateJSONKeys(raw []byte) error {
 // rejectDuplicateJSONKeys checks every object before a map decoder can collapse
 // duplicate user keys. The migration must never serialize such a document.
 func rejectDuplicateJSONKeys(raw []byte) error {
+	_, raw = splitJSONBOM(raw)
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
@@ -488,10 +561,11 @@ func RemoveJSONAgentTools(raw []byte, names ...string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(encoded, '\n'), nil
+	return withJSONBOMOf(raw, append(encoded, '\n')), nil
 }
 
 func normalizeJSON(raw []byte) []byte {
+	_, raw = splitJSONBOM(raw)
 	withoutComments := stripJSONComments(raw)
 	return stripTrailingCommas(withoutComments)
 }
