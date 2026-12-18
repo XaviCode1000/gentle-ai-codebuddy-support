@@ -170,10 +170,10 @@ func reviewImmutableRuntimeCapabilityChecking(agent model.AgentID, openCodeRunti
 	switch agent {
 	case model.AgentClaudeCode:
 		policy.Eligible = true
-	case model.AgentCodeBuddy:
-		// CodeBuddy rebuilds Claude's fresh-reviewer boundary: a generated
+	case model.AgentWorkBuddy:
+		// WorkBuddy rebuilds Claude's fresh-reviewer boundary: a generated
 		// prompt-carried reviewer with no live tools, launched as an isolated
-		// print-mode process (see reviewerprovider.CodeBuddyAdapter).
+		// print-mode process (see reviewerprovider.WorkBuddyAdapter).
 		policy.Eligible = true
 	case model.AgentCodex:
 		policy.Eligible = true
@@ -200,7 +200,7 @@ func reviewImmutableRuntimeCapabilityChecking(agent model.AgentID, openCodeRunti
 		return policy
 	}
 	switch agent {
-	case model.AgentClaudeCode, model.AgentCodeBuddy:
+	case model.AgentClaudeCode, model.AgentWorkBuddy:
 		policy.Transport = reviewImmutableTransportClaudePromptCarried
 	case model.AgentOpenCode:
 		policy.Transport = reviewImmutableTransportOpenCodeProviderInjected

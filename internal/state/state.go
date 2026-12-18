@@ -247,7 +247,37 @@ func Read(homeDir string) (InstallState, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return InstallState{}, err
 	}
+	s.InstalledAgents = normalizeInstalledAgents(s.InstalledAgents)
 	return s, nil
+}
+
+// normalizeInstalledAgents rewrites legacy agent identifiers to their canonical
+// form and drops duplicates introduced by that rewrite. The persisted
+// "codebuddy" id from before the WorkBuddy Code rename is migrated in memory and
+// written back in canonical form on the next state write.
+func normalizeInstalledAgents(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	changed := false
+	for _, value := range values {
+		normalized := string(model.NormalizeAgentID(model.AgentID(value)))
+		if normalized != value {
+			changed = true
+		}
+		if _, ok := seen[normalized]; ok {
+			changed = true
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	if !changed {
+		return values
+	}
+	return out
 }
 
 func (s *InstallState) SetSelection(selection model.Selection) {

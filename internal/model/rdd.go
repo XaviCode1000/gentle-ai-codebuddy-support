@@ -11,7 +11,7 @@ package model
 // the transport, but its prompt and agents are owned by Gentle Shell.
 var receiptDrivenDevelopmentAgents = []AgentID{
 	AgentClaudeCode,
-	AgentCodeBuddy,
+	AgentWorkBuddy,
 	AgentCodex,
 	AgentOpenCode,
 	AgentPi,

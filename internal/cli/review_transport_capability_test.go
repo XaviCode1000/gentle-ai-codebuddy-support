@@ -62,7 +62,7 @@ func TestImmutableReviewRuntimeCapabilityIsClosedCatalogSet(t *testing.T) {
 		t.Run(string(agent.ID), func(t *testing.T) {
 			capability := reviewImmutableRuntimeCapability(agent.ID)
 			want := agent.ID == model.AgentClaudeCode ||
-				agent.ID == model.AgentCodeBuddy ||
+				agent.ID == model.AgentWorkBuddy ||
 				agent.ID == model.AgentOpenCode ||
 				agent.ID == model.AgentCodex ||
 				agent.ID == model.AgentPi

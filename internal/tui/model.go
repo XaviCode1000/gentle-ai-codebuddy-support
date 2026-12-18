@@ -4423,7 +4423,7 @@ func detectedAgentIDs(detection system.DetectionResult) []model.AgentID {
 		if !cfg.Exists {
 			continue
 		}
-		switch strings.TrimSpace(cfg.Agent) {
+		switch string(model.NormalizeAgentID(model.AgentID(strings.TrimSpace(cfg.Agent)))) {
 		case string(model.AgentClaudeCode):
 			selected = append(selected, model.AgentClaudeCode)
 		case string(model.AgentOpenCode):
@@ -4448,8 +4448,8 @@ func detectedAgentIDs(detection system.DetectionResult) []model.AgentID {
 			selected = append(selected, model.AgentPi)
 		case string(model.AgentHermes):
 			selected = append(selected, model.AgentHermes)
-		case string(model.AgentCodeBuddy):
-			selected = append(selected, model.AgentCodeBuddy)
+		case string(model.AgentWorkBuddy):
+			selected = append(selected, model.AgentWorkBuddy)
 		}
 	}
 	return selected

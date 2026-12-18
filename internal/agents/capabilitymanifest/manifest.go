@@ -165,7 +165,7 @@ var reviewTransportExposureByAgent = func() map[model.AgentID]ContractExposure {
 		exposure[agent] = ContractExposureDormant
 	}
 	exposure[model.AgentClaudeCode] = ContractExposureAdvertised
-	exposure[model.AgentCodeBuddy] = ContractExposureAdvertised
+	exposure[model.AgentWorkBuddy] = ContractExposureAdvertised
 	exposure[model.AgentOpenCode] = ContractExposureAdvertised
 	exposure[model.AgentCodex] = ContractExposureAdvertised
 	exposure[model.AgentPi] = ContractExposureAdvertised
@@ -194,7 +194,7 @@ var immutableReviewExecutorExposureByAgent = func() map[model.AgentID]ContractEx
 		exposure[agent] = ContractExposureDormant
 	}
 	exposure[model.AgentClaudeCode] = ContractExposureAdvertised
-	exposure[model.AgentCodeBuddy] = ContractExposureAdvertised
+	exposure[model.AgentWorkBuddy] = ContractExposureAdvertised
 	exposure[model.AgentOpenCode] = ContractExposureAdvertised
 	exposure[model.AgentCodex] = ContractExposureAdvertised
 	exposure[model.AgentPi] = ContractExposureAdvertised
@@ -321,7 +321,7 @@ var featureClaimsByAgent = map[model.AgentID]AgentFeatureClaims{
 		OutputStyles: true, SlashCommands: true,
 		FileSubAgents: true, Skills: true, SystemPrompt: true, MCP: true,
 	},
-	model.AgentCodeBuddy: {
+	model.AgentWorkBuddy: {
 		OutputStyles: true, SlashCommands: true,
 		FileSubAgents: true, Skills: true, SystemPrompt: true, MCP: true,
 	},
