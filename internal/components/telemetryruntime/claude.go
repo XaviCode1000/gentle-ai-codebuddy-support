@@ -19,11 +19,11 @@ func SendClaude(ctx context.Context, home string, getenv func(string) string, in
 	return sendClaudeShape(ctx, home, getenv, input, client, "claude-code")
 }
 
-// SendCodeBuddy handles one CodeBuddy hook. CodeBuddy clones Claude Code's hook
+// SendWorkBuddy handles one WorkBuddy hook. WorkBuddy clones Claude Code's hook
 // schema (the same SessionStart/Stop/SubagentStop payload and transcript
 // layout), so it reuses the exact parse-and-normalize path under its own host
 // label; only the emitted host differs.
-func SendCodeBuddy(ctx context.Context, home string, getenv func(string) string, input io.Reader, client *http.Client) string {
+func SendWorkBuddy(ctx context.Context, home string, getenv func(string) string, input io.Reader, client *http.Client) string {
 	return sendClaudeShape(ctx, home, getenv, input, client, "codebuddy")
 }
 
@@ -53,7 +53,11 @@ func sendClaudeShape(ctx context.Context, home string, getenv func(string) strin
 			usage, _ = telemetry.ParseClaudeTranscriptTail(tail, firstPartial, hook.LastAssistantDigest)
 		}
 		if telemetry.ClaudeNamedAgent(hook.AgentType) {
-			definition, _, _ = readClaudeFile(home, filepath.Join(home, ".claude", "agents", hook.AgentType+".md"), telemetry.ClaudeAgentMaxBytes, false)
+			agentsDir := ".claude"
+			if host == "codebuddy" {
+				agentsDir = ".codebuddy"
+			}
+			definition, _, _ = readClaudeFile(home, filepath.Join(home, agentsDir, "agents", hook.AgentType+".md"), telemetry.ClaudeAgentMaxBytes, false)
 		}
 	case "Stop":
 		// Stop reads its own transcript tail the same way SubagentStop reads a
