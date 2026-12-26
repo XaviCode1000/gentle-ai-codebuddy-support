@@ -88,6 +88,7 @@ func TestDefaultRegistrySupportedAgentsMatchesFactoryAgents(t *testing.T) {
 		model.AgentTrae,
 		model.AgentVSCodeCopilot,
 		model.AgentWindsurf,
+		model.AgentWorkBuddy,
 	}
 
 	if got := registry.SupportedAgents(); !reflect.DeepEqual(got, want) {

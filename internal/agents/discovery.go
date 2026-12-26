@@ -106,7 +106,7 @@ type SelectionScope struct {
 func SelectionScopeFromInstallState(s state.InstallState) SelectionScope {
 	ids := make([]model.AgentID, 0, len(s.InstalledAgents))
 	for _, id := range s.InstalledAgents {
-		ids = append(ids, model.AgentID(id))
+		ids = append(ids, model.NormalizeAgentID(model.AgentID(id)))
 	}
 	if len(ids) > 0 || s.SelectionConfigured {
 		return SelectionScope{Mode: SelectionScopeConfigured, AgentIDs: ids}
