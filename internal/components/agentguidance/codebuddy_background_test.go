@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func writeCodeBuddyAgent(t *testing.T, content string) string {
+func writeWorkBuddyAgent(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "gentle-ai-orchestrator.md")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -16,11 +16,11 @@ func writeCodeBuddyAgent(t *testing.T, content string) string {
 	return path
 }
 
-func TestApplyCodeBuddyBackgroundPolicy(t *testing.T) {
+func TestApplyWorkBuddyBackgroundPolicy(t *testing.T) {
 	const base = "---\nname: gentle-ai-orchestrator\n---\n\n# Orchestrator\n\nBody text.\n"
-	path := writeCodeBuddyAgent(t, base)
+	path := writeWorkBuddyAgent(t, base)
 
-	result, err := ApplyCodeBuddyBackgroundPolicy(path, true)
+	result, err := ApplyWorkBuddyBackgroundPolicy(path, true)
 	if err != nil {
 		t.Fatalf("enable error = %v", err)
 	}
@@ -31,7 +31,7 @@ func TestApplyCodeBuddyBackgroundPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	if !strings.Contains(string(enabled), codebuddyBackgroundStart) || !strings.Contains(string(enabled), codebuddyBackgroundEnd) {
+	if !strings.Contains(string(enabled), workbuddyBackgroundStart) || !strings.Contains(string(enabled), workbuddyBackgroundEnd) {
 		t.Fatalf("enabled policy missing markers:\n%s", enabled)
 	}
 	if !strings.Contains(string(enabled), "run_in_background: true") {
@@ -41,32 +41,32 @@ func TestApplyCodeBuddyBackgroundPolicy(t *testing.T) {
 		t.Fatalf("enable rewrote the agent prefix:\n%s", enabled)
 	}
 
-	again, err := ApplyCodeBuddyBackgroundPolicy(path, true)
+	again, err := ApplyWorkBuddyBackgroundPolicy(path, true)
 	if err != nil {
 		t.Fatalf("second enable error = %v", err)
 	}
 	if again.Changed {
 		t.Fatal("second enable reported a change")
 	}
-	if strings.Count(string(enabled), codebuddyBackgroundStart) != 1 {
+	if strings.Count(string(enabled), workbuddyBackgroundStart) != 1 {
 		t.Fatalf("policy block duplicated:\n%s", enabled)
 	}
 
-	if _, err := ApplyCodeBuddyBackgroundPolicy(path, false); err != nil {
+	if _, err := ApplyWorkBuddyBackgroundPolicy(path, false); err != nil {
 		t.Fatalf("disable error = %v", err)
 	}
 	disabled, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	if strings.Contains(string(disabled), codebuddyBackgroundStart) {
+	if strings.Contains(string(disabled), workbuddyBackgroundStart) {
 		t.Fatalf("disable left the policy block behind:\n%s", disabled)
 	}
 	if !strings.Contains(string(disabled), "Body text.") {
 		t.Fatalf("disable removed user content:\n%s", disabled)
 	}
 
-	offAgain, err := ApplyCodeBuddyBackgroundPolicy(path, false)
+	offAgain, err := ApplyWorkBuddyBackgroundPolicy(path, false)
 	if err != nil {
 		t.Fatalf("second disable error = %v", err)
 	}
@@ -75,9 +75,9 @@ func TestApplyCodeBuddyBackgroundPolicy(t *testing.T) {
 	}
 }
 
-func TestApplyCodeBuddyBackgroundPolicyMissingFileIsNoOp(t *testing.T) {
+func TestApplyWorkBuddyBackgroundPolicyMissingFileIsNoOp(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.md")
-	result, err := ApplyCodeBuddyBackgroundPolicy(path, true)
+	result, err := ApplyWorkBuddyBackgroundPolicy(path, true)
 	if err != nil {
 		t.Fatalf("error = %v", err)
 	}
@@ -89,16 +89,16 @@ func TestApplyCodeBuddyBackgroundPolicyMissingFileIsNoOp(t *testing.T) {
 	}
 }
 
-func TestApplyCodeBuddyBackgroundPolicyRejectsBrokenMarkers(t *testing.T) {
+func TestApplyWorkBuddyBackgroundPolicyRejectsBrokenMarkers(t *testing.T) {
 	for name, content := range map[string]string{
-		"start only": "body\n" + codebuddyBackgroundStart + "\npolicy\n",
-		"end only":   "body\npolicy\n" + codebuddyBackgroundEnd + "\n",
-		"reversed":   codebuddyBackgroundEnd + "\npolicy\n" + codebuddyBackgroundStart + "\n",
-		"duplicated": codebuddyBackgroundStart + "\na\n" + codebuddyBackgroundEnd + "\n" + codebuddyBackgroundStart + "\nb\n" + codebuddyBackgroundEnd + "\n",
+		"start only": "body\n" + workbuddyBackgroundStart + "\npolicy\n",
+		"end only":   "body\npolicy\n" + workbuddyBackgroundEnd + "\n",
+		"reversed":   workbuddyBackgroundEnd + "\npolicy\n" + workbuddyBackgroundStart + "\n",
+		"duplicated": workbuddyBackgroundStart + "\na\n" + workbuddyBackgroundEnd + "\n" + workbuddyBackgroundStart + "\nb\n" + workbuddyBackgroundEnd + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			path := writeCodeBuddyAgent(t, content)
-			if _, err := ApplyCodeBuddyBackgroundPolicy(path, true); err == nil {
+			path := writeWorkBuddyAgent(t, content)
+			if _, err := ApplyWorkBuddyBackgroundPolicy(path, true); err == nil {
 				t.Fatal("expected an error for broken markers")
 			}
 		})

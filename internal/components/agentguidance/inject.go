@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,12 +189,35 @@ func InjectRoutingWithOptions(targetDir string, agent model.AgentID, options Rou
 	case deliveryJinjaModule:
 		return injectJinjaModule(targetDir, delivery, agent, merge)
 	case deliveryOrchestratorModules:
-		return commitOrchestratorCoreAt(filepath.Dir(delivery.paths[0]), delivery.paths[0], merge, modules)
+		result, err := commitOrchestratorCoreAt(filepath.Dir(delivery.paths[0]), delivery.paths[0], merge, modules)
+		if err == nil || result.Changed || !keepsFullTextWithoutModules(targetDir, agent) {
+			return result, err
+		}
+		// What only the attempt can show: a user file with other bytes at a
+		// module path, or a directory that cannot be written.
+		delivery.modulesBlocked = err
+		orchestrator, err = RenderOrchestratorWithSource(agent, options.ReviewContract, options.OrchestratorCapability) // read by merge
+		if err != nil {
+			return Result{}, err
+		}
 	case deliveryOrchestratorAgent:
 		return injectOrchestratorAgent(delivery, merge)
-	default:
-		return injectPromptSection(delivery, merge)
 	}
+	if delivery.modulesBlocked != nil {
+		log.Printf("orchestrator modules not installed, keeping the full orchestrator in %s: %v", delivery.paths[0], delivery.modulesBlocked)
+	}
+	return injectPromptSection(delivery, merge)
+}
+
+// keepsFullTextWithoutModules reports whether agent keeps the full orchestrator
+// when its modules cannot be installed: Claude homes that never had them used
+// to install fine. With a module ledger it fails closed, as Codex does.
+func keepsFullTextWithoutModules(targetDir string, agent model.AgentID) bool {
+	if agent != model.AgentClaudeCode {
+		return false
+	}
+	_, _, installed, err := globalModuleLedger(targetDir, agent)
+	return err == nil && !installed
 }
 
 // RoutingPathsWithOptions reports the exact filesystem paths
@@ -260,6 +284,8 @@ type routingDelivery struct {
 	// template must be restored before the module is worth writing.
 	bootstrapper templateBootstrapper
 	paths        []string
+	// modulesBlocked is why requested modules are not delivered.
+	modulesBlocked error
 	// orchestratorAgentName is set only for deliveryOrchestratorAgent, whose
 	// settings document must name the managed main agent.
 	orchestratorAgentName string
@@ -339,7 +365,24 @@ func resolveRoutingDelivery(targetDir string, agent model.AgentID, options Routi
 		if !filepath.IsAbs(corePath) || filepath.Dir(corePath) != configDir {
 			return routingDelivery{}, fmt.Errorf("%w: %s global module core %q is outside config dir %q", ErrInvalidTarget, agent, corePath, configDir)
 		}
-		return routingDelivery{kind: deliveryOrchestratorModules, adapter: adapter, paths: orchestratorCorePathsFor(configDir, filepath.Base(corePath))}, nil
+		paths := orchestratorCorePathsFor(configDir, filepath.Base(corePath))
+		// The core must be able to name the module directory, and install and
+		// sync read these paths for their snapshot first. The removal plan
+		// writes nothing and rejects any path they cannot read. Every module and
+		// the ledger go into moduleDir, which the atomic writer would leave 0755.
+		if moduleDir := filepath.Dir(paths[1]); keepsFullTextWithoutModules(targetDir, agent) {
+			err := validateOrchestratorModuleDir(moduleDir)
+			if err == nil {
+				_, err = prepareOrchestratorModuleRemoval(configDir)
+			}
+			if info, statErr := os.Stat(moduleDir); err == nil && statErr == nil && info.Mode().Perm()&0o200 == 0 {
+				err = fmt.Errorf("orchestrator module directory %s is read-only", moduleDir)
+			}
+			if err != nil {
+				return routingDelivery{kind: deliveryPromptSection, adapter: adapter, paths: []string{corePath}, modulesBlocked: err}, nil
+			}
+		}
+		return routingDelivery{kind: deliveryOrchestratorModules, adapter: adapter, paths: paths}, nil
 
 	default:
 		promptPath := adapter.SystemPromptFile(targetDir)
@@ -466,14 +509,14 @@ func requireModuleIsIncluded(adapter agents.Adapter, agent model.AgentID, target
 	return nil
 }
 
-// orchestratorAgentDescription is the description CodeBuddy requires on every
+// orchestratorAgentDescription is the description WorkBuddy requires on every
 // agent definition. It is static so a reinstall produces byte-identical output.
 const orchestratorAgentDescription = "Gentle AI ODD orchestrator (Agent Teams Lite), managed by gentle-ai."
 
 // injectOrchestratorAgent delivers the orchestrator as the runtime's managed
 // main agent and selects it in settings.
 //
-// CodeBuddy rejects any memory file above 40,000 characters outright, which
+// WorkBuddy rejects any memory file above 40,000 characters outright, which
 // silently dropped the whole orchestrator and routing block (and, with it,
 // delegation). Agent definitions carry no such cap and are applied to the main
 // thread through the settings `agent` key, so the same rendered content reaches
@@ -485,7 +528,7 @@ func injectOrchestratorAgent(delivery routingDelivery, merge guidanceMerge) (Res
 
 	body := strings.TrimSpace(merge(""))
 	// disable-model-invocation keeps the orchestrator out of the model's
-	// Agent-tool candidate list: CodeBuddy treats every agents/ file as
+	// Agent-tool candidate list: WorkBuddy treats every agents/ file as
 	// dispatchable, and the main thread binds through settings.agent without
 	// consulting that list, so the flag removes only the role confusion of
 	// the orchestrator dispatching itself as a subagent.

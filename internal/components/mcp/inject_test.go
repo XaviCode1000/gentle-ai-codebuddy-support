@@ -16,7 +16,6 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/antigravity"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/claude"
-	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codebuddy"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/codex"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/hermes"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/kilocode"
@@ -24,6 +23,7 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/openclaw"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/opencode"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/vscode"
+	"github.com/gentleman-programming/gentle-ai/v5/internal/agents/workbuddy"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/system"
 	"github.com/gentleman-programming/gentle-ai/v5/internal/versions"
@@ -101,7 +101,7 @@ func cursorAdapter(t *testing.T) agents.Adapter {
 
 func antigravityAdapter() agents.Adapter { return antigravity.NewAdapter() }
 func claudeAdapter() agents.Adapter      { return claude.NewAdapter() }
-func codebuddyAdapter() agents.Adapter   { return codebuddy.NewAdapter() }
+func codebuddyAdapter() agents.Adapter   { return workbuddy.NewAdapter() }
 func hermesAdapter() agents.Adapter      { return hermes.NewAdapter() }
 func kilocodeAdapter() agents.Adapter    { return kilocode.NewAdapter() }
 func kimiAdapter() agents.Adapter        { return kimi.NewAdapter() }
@@ -438,16 +438,12 @@ func TestInjectOpenCodeAndKilocodePreserveContext7Headers(t *testing.T) {
 	}
 }
 
-func TestInjectOpenCodeAndKilocodeRecoverMalformedSettingsAndDiscardInvalidHeaders(t *testing.T) {
+func TestInjectOpenCodeAndKilocodeKeepCustomHeadersEntry(t *testing.T) {
 	tests := []struct {
 		name     string
 		adapter  agents.Adapter
 		existing string
 	}{
-		{name: "OpenCode malformed settings", adapter: opencodeAdapter(), existing: `{malformed`},
-		{name: "KiloCode malformed settings", adapter: kilocodeAdapter(), existing: `{malformed`},
-		{name: "OpenCode malformed headers", adapter: opencodeAdapter(), existing: `{"mcp":{"context7":{"headers":`},
-		{name: "KiloCode malformed headers", adapter: kilocodeAdapter(), existing: `{"mcp":{"context7":{"headers":`},
 		{name: "OpenCode non-object headers", adapter: opencodeAdapter(), existing: `{"mcp":{"context7":{"headers":["secret"]}}}`},
 		{name: "KiloCode non-object headers", adapter: kilocodeAdapter(), existing: `{"mcp":{"context7":{"headers":"secret"}}}`},
 	}
@@ -467,32 +463,47 @@ func TestInjectOpenCodeAndKilocodeRecoverMalformedSettingsAndDiscardInvalidHeade
 			if err != nil {
 				t.Fatalf("Inject() first error = %v", err)
 			}
-			if strings.Contains(tt.name, "non-object") {
-				if first.Changed {
-					t.Fatal("custom headers entry changed")
-				}
-				assertContext7FileUnchanged(t, configPath, tt.existing)
-				return
+			if first.Changed {
+				t.Fatal("custom headers entry changed")
 			}
-			if !first.Changed {
-				t.Fatal("Inject() first changed = false")
-			}
-
-			assertOpenCodeRemoteContext7Schema(t, configPath)
-			context7 := readOpenCodeContext7Entry(t, configPath)
-			if _, exists := context7["headers"]; exists {
-				t.Fatalf("mcp.context7.headers = %#v; want invalid headers discarded", context7["headers"])
-			}
-
-			second, err := Inject(home, home, tt.adapter)
-			if err != nil {
-				t.Fatalf("Inject() second error = %v", err)
-			}
-			if second.Changed {
-				t.Fatal("Inject() second changed = true")
-			}
+			assertContext7FileUnchanged(t, configPath, tt.existing)
 		})
 	}
+}
+
+// Every agent whose Context7 entry is merged into a user file refuses a file it
+// cannot parse and leaves its bytes alone (#5975, #6555).
+func TestInjectRefusesUnparsableUserFile(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		adapter  agents.Adapter
+		path     func(agents.Adapter, string) string
+		existing string
+	}{
+		{name: "OpenCode", adapter: opencodeAdapter(), path: agents.Adapter.SettingsPath, existing: `{malformed`},
+		{name: "KiloCode", adapter: kilocodeAdapter(), path: agents.Adapter.SettingsPath, existing: `{"mcp":{"context7":{"headers":`},
+		{name: "Cursor", adapter: cursorAdapter(t), path: context7ConfigPath, existing: "allow: all"},
+		{name: "OpenClaw JSON5", adapter: openclawAdapter(), path: agents.Adapter.SettingsPath, existing: "{gateway: {auth: {mode: 'token'}}}"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			path := tt.path(tt.adapter, home)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tt.existing), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Inject(home, home, tt.adapter); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", path)) {
+				t.Fatalf("Inject() error = %v, want a refusal naming %q", err, path)
+			}
+			assertContext7FileUnchanged(t, path, tt.existing)
+		})
+	}
+}
+
+func context7ConfigPath(adapter agents.Adapter, home string) string {
+	return adapter.MCPConfigPath(home, "context7")
 }
 
 func TestInjectOpenCodeRejectsMalformedJSONCSettingsWithoutReplacingBytes(t *testing.T) {
@@ -769,11 +780,11 @@ func TestInjectClaudeWorkspaceWritesMCPJSONAndIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON verifies that CodeBuddy
+// TestInjectWorkBuddyWorkspaceWritesProjectMCPJSON verifies that WorkBuddy
 // workspace scope (home != workspace) writes Context7 into <project-root>/.mcp.json
-// — the file CodeBuddy loads project-scoped MCP servers from — instead of the
-// inert <project>/.codebuddy/.mcp.json, which CodeBuddy never reads.
-func TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
+// — the file WorkBuddy loads project-scoped MCP servers from — instead of the
+// inert <project>/.codebuddy/.mcp.json, which WorkBuddy never reads.
+func TestInjectWorkBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
 	home := t.TempDir()
 	workspace := t.TempDir()
 	mcpPath := filepath.Join(workspace, ".mcp.json")
@@ -804,18 +815,22 @@ func TestInjectCodeBuddyWorkspaceWritesProjectMCPJSON(t *testing.T) {
 	}
 }
 
-// TestInjectCodeBuddyUserScopeWritesCodeBuddyMCPJSON pins the user-scope path:
-// CodeBuddy reads ~/.codebuddy/.mcp.json, so home scope must keep using it.
-func TestInjectCodeBuddyUserScopeWritesCodeBuddyMCPJSON(t *testing.T) {
+// TestInjectWorkBuddyUserScopeWritesWorkBuddyMCPJSON pins the user-scope path:
+// WorkBuddy reads ~/.codebuddy/mcp.json, so home scope writes it and leaves the
+// pre-5.0 ~/.codebuddy/.mcp.json untouched.
+func TestInjectWorkBuddyUserScopeWritesWorkBuddyMCPJSON(t *testing.T) {
 	home := t.TempDir()
 
 	if _, err := Inject(home, home, codebuddyAdapter()); err != nil {
 		t.Fatalf("Inject() error = %v", err)
 	}
 
-	readMCPServersContext7Entry(t, filepath.Join(home, ".codebuddy", ".mcp.json"))
+	readMCPServersContext7Entry(t, filepath.Join(home, ".codebuddy", "mcp.json"))
 	if _, err := os.Stat(filepath.Join(home, ".mcp.json")); !os.IsNotExist(err) {
 		t.Fatalf("user scope must not write <home>/.mcp.json; stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".codebuddy", ".mcp.json")); !os.IsNotExist(err) {
+		t.Fatalf("user scope must not write the legacy ~/.codebuddy/.mcp.json; stat err = %v", err)
 	}
 }
 
@@ -1142,44 +1157,6 @@ func TestInjectClaudeRefusesCorruptUserConfig(t *testing.T) {
 	}
 	if string(after) != string(corrupt) {
 		t.Fatalf("corrupt ~/.claude.json must be left byte-identical; got %s", after)
-	}
-}
-
-func TestInjectCursorWithMalformedMCPJsonRecovery(t *testing.T) {
-	// Real Windows users may have a ~/.cursor/mcp.json that starts with non-JSON
-	// content (e.g. "allow: all" or just "a"). The installer should recover by
-	// treating the broken file as {} and proceeding with the overlay merge.
-	home := t.TempDir()
-	adapter := cursorAdapter(t)
-
-	// Pre-create ~/.cursor/mcp.json with invalid (non-JSON) content.
-	mcpPath := adapter.MCPConfigPath(home, "context7")
-	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o755); err != nil {
-		t.Fatalf("MkdirAll error = %v", err)
-	}
-	if err := os.WriteFile(mcpPath, []byte("allow: all"), 0o644); err != nil {
-		t.Fatalf("WriteFile(malformed mcp.json) error = %v", err)
-	}
-
-	result, err := Inject(home, home, adapter)
-	if err != nil {
-		t.Fatalf("Inject(cursor) with malformed mcp.json error = %v; want nil (should recover)", err)
-	}
-	if !result.Changed {
-		t.Fatalf("Inject(cursor) changed = false; want true")
-	}
-
-	content, err := os.ReadFile(mcpPath)
-	if err != nil {
-		t.Fatalf("ReadFile(mcp.json) error = %v", err)
-	}
-
-	text := string(content)
-	if !strings.Contains(text, `"mcpServers"`) {
-		t.Fatalf("mcp.json missing mcpServers key; got:\n%s", text)
-	}
-	if !strings.Contains(text, `"context7"`) {
-		t.Fatalf("mcp.json missing context7 server entry; got:\n%s", text)
 	}
 }
 

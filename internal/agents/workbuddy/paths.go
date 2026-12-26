@@ -1,4 +1,4 @@
-package codebuddy
+package workbuddy
 
 import "path/filepath"
 

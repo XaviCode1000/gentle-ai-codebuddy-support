@@ -14,7 +14,7 @@ import (
 // section's ceiling rises from four to six for the intentional ODD rewrite;
 // its common safety anchors remain checked on every runtime below. Removing
 // a section is an inventory change; new uncoordinated drift must fail.
-// "Delegation Rules" rises from eleven to twelve for the intentional CodeBuddy
+// "Delegation Rules" rises from eleven to twelve for the intentional WorkBuddy
 // runtime, whose only difference is naming its own native delegation tool.
 var orchestratorSectionDriftRatchet = []struct {
 	name        string

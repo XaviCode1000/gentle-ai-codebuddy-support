@@ -1,4 +1,4 @@
-package codebuddy
+package workbuddy
 
 import (
 	"path/filepath"
@@ -12,8 +12,8 @@ import (
 // TestAdapter_Agent pins the identity returned by Agent().
 func TestAdapter_Agent(t *testing.T) {
 	a := NewAdapter()
-	if got := a.Agent(); got != model.AgentCodeBuddy {
-		t.Errorf("Agent() = %v, want %v", got, model.AgentCodeBuddy)
+	if got := a.Agent(); got != model.AgentWorkBuddy {
+		t.Errorf("Agent() = %v, want %v", got, model.AgentWorkBuddy)
 	}
 }
 
@@ -25,7 +25,7 @@ func TestAdapter_Tier(t *testing.T) {
 	}
 }
 
-// TestAdapter_ConfigPaths pins the CodeBuddy config paths under ~/.codebuddy.
+// TestAdapter_ConfigPaths pins the WorkBuddy config paths under ~/.codebuddy.
 func TestAdapter_ConfigPaths(t *testing.T) {
 	a := NewAdapter()
 	homeDir := "/home/test"
@@ -39,7 +39,7 @@ func TestAdapter_ConfigPaths(t *testing.T) {
 		{"SystemPromptDir", a.SystemPromptDir(homeDir), filepath.Join(homeDir, ".codebuddy")},
 		{"SystemPromptFile", a.SystemPromptFile(homeDir), filepath.Join(homeDir, ".codebuddy", "CODEBUDDY.md")},
 		{"SettingsPath", a.SettingsPath(homeDir), filepath.Join(homeDir, ".codebuddy", "settings.json")},
-		{"MCPConfigPath", a.MCPConfigPath(homeDir, ""), filepath.Join(homeDir, ".codebuddy", ".mcp.json")},
+		{"MCPConfigPath", a.MCPConfigPath(homeDir, ""), filepath.Join(homeDir, ".codebuddy", "mcp.json")},
 		{"SubAgentsDir", a.SubAgentsDir(homeDir), filepath.Join(homeDir, ".codebuddy", "agents")},
 		{"CommandsDir", a.CommandsDir(homeDir), filepath.Join(homeDir, ".codebuddy", "commands")},
 		{"SkillsDir", a.SkillsDir(homeDir), filepath.Join(homeDir, ".codebuddy", "skills")},
@@ -67,12 +67,12 @@ func TestAdapter_ConfigPathsSuffixes(t *testing.T) {
 	if got := a.SettingsPath(homeDir); !strings.HasSuffix(got, "settings.json") {
 		t.Errorf("SettingsPath() = %q, want suffix settings.json", got)
 	}
-	if got := a.MCPConfigPath(homeDir, ""); !strings.HasSuffix(got, ".mcp.json") {
-		t.Errorf("MCPConfigPath() = %q, want suffix .mcp.json", got)
+	if got := a.MCPConfigPath(homeDir, ""); !strings.HasSuffix(got, "mcp.json") {
+		t.Errorf("MCPConfigPath() = %q, want suffix mcp.json", got)
 	}
 }
 
-// TestAdapter_Capabilities pins that CodeBuddy, like Claude Code, supports the
+// TestAdapter_Capabilities pins that WorkBuddy, like Claude Code, supports the
 // full set of injection mechanisms gentle-ai manages.
 func TestAdapter_Capabilities(t *testing.T) {
 	a := NewAdapter()
@@ -105,8 +105,8 @@ func TestAdapter_CapabilityManifestMatchesPredicates(t *testing.T) {
 	a := NewAdapter()
 	manifest := a.CapabilityManifest()
 
-	if manifest.AgentID != model.AgentCodeBuddy {
-		t.Errorf("CapabilityManifest().AgentID = %v, want %v", manifest.AgentID, model.AgentCodeBuddy)
+	if manifest.AgentID != model.AgentWorkBuddy {
+		t.Errorf("CapabilityManifest().AgentID = %v, want %v", manifest.AgentID, model.AgentWorkBuddy)
 	}
 
 	features := manifest.Features
@@ -130,12 +130,12 @@ func TestAdapter_CapabilityManifestMatchesPredicates(t *testing.T) {
 	}
 }
 
-// TestAdapter_ManifestResolves pins that MustForAgent succeeds for CodeBuddy.
+// TestAdapter_ManifestResolves pins that MustForAgent succeeds for WorkBuddy.
 func TestAdapter_ManifestResolves(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
-			t.Fatalf("MustForAgent() panicked for CodeBuddy: %v", r)
+			t.Fatalf("MustForAgent() panicked for WorkBuddy: %v", r)
 		}
 	}()
-	_ = capabilitymanifest.MustForAgent(model.AgentCodeBuddy)
+	_ = capabilitymanifest.MustForAgent(model.AgentWorkBuddy)
 }

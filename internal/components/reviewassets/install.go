@@ -29,10 +29,10 @@ var NativeAgentManifest = map[model.AgentID][]string{
 	model.AgentCursor:      {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
 	model.AgentAntigravity: {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md"},
 	model.AgentKimi:        {"gentleman.yaml"},
-	// CodeBuddy receives Judgment Day and the receipt-driven review lenses,
+	// WorkBuddy receives Judgment Day and the receipt-driven review lenses,
 	// refuter, and validator: it advertises the review transport and captures
 	// in process, like Claude.
-	model.AgentCodeBuddy: {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md", "review-readability.md", "review-refuter.md", "review-reliability.md", "review-resilience.md", "review-risk.md"},
+	model.AgentWorkBuddy: {"jd-fix-agent.md", "jd-judge-a.md", "jd-judge-b.md", "review-readability.md", "review-refuter.md", "review-reliability.md", "review-resilience.md", "review-risk.md"},
 }
 
 // RetiredNativeAgentManifest lists the review agents earlier releases installed
@@ -280,10 +280,7 @@ func renderNativeAgent(adapter agents.Adapter, name string, opts InstallOptions)
 	}
 	content = engramToolPlaceholder.ReplaceAllString(content, "mcp__engram__$1, mcp__plugin_engram_engram__$1")
 	if filepath.Ext(name) == ".md" {
-		content = InjectCodeGraphToolGrant(content, adapter.Agent(), opts.CodeGraphGuidanceMarkdown)
-		if strings.TrimSpace(opts.CodeGraphGuidanceMarkdown) != "" {
-			content = filemerge.InjectMarkdownSection(content, "codegraph-guidance", opts.CodeGraphGuidanceMarkdown)
-		}
+		content = injectCodeGraph(content, adapter.Agent(), opts.CodeGraphGuidanceMarkdown)
 		content = filemerge.InjectMarkdownSection(content, "agent-language-contract", strings.TrimSpace(assets.MustRead("generic/agent-language-contract.md")))
 		content = agentguidance.InjectRemoteAuthorization(content)
 	}

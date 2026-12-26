@@ -10,7 +10,7 @@ import "github.com/gentleman-programming/gentle-ai/v5/internal/model"
 // prose never expands it.
 var registeredRuntimeIdentities = []string{
 	"claude-code",
-	"codebuddy",
+	"workbuddy",
 	"codex",
 	"opencode",
 	"pi",

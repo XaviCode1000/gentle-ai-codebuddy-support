@@ -72,10 +72,29 @@ const (
 	AgentTrae          AgentID = "trae-ide"
 	AgentHermes        AgentID = "hermes"
 	AgentConductor     AgentID = "conductor"
-	AgentCodeBuddy     AgentID = "codebuddy"
+	AgentWorkBuddy     AgentID = "workbuddy"
+	// AgentCodeBuddy is the legacy identifier kept as a source-compatible alias.
+	// Canonical code uses AgentWorkBuddy; the legacy "codebuddy" value is still
+	// accepted at input boundaries through NormalizeAgentID.
+	AgentCodeBuddy AgentID = AgentWorkBuddy
 )
 
 const AgentGitHubCopilotCLI AgentID = "github-copilot-cli"
+
+// legacyCodeBuddyAgentID is the identifier persisted by releases before the
+// CodeBuddy -> WorkBuddy Code rename. It is accepted as an input alias only and
+// never becomes canonical identity.
+const legacyCodeBuddyAgentID AgentID = "codebuddy"
+
+// NormalizeAgentID maps accepted legacy agent identifiers onto their canonical
+// identity. Unknown identifiers pass through unchanged so existing validation
+// still rejects them.
+func NormalizeAgentID(id AgentID) AgentID {
+	if id == legacyCodeBuddyAgentID {
+		return AgentWorkBuddy
+	}
+	return id
+}
 
 // SupportTier indicates how fully an agent supports the Gentleman AI ecosystem.
 // All current agents receive the full SDD orchestrator, skill files, MCP config,

@@ -946,15 +946,15 @@ func TestInjectRoutingDeliversNoRetiredControlPlaneVocabulary(t *testing.T) {
 	}
 }
 
-// TestInjectRoutingCodeBuddyInstallsManagedMainAgent pins the delivery that
-// fixes CodeBuddy's 40,000-character memory cap: the orchestrator and routing
+// TestInjectRoutingWorkBuddyInstallsManagedMainAgent pins the delivery that
+// fixes WorkBuddy's 40,000-character memory cap: the orchestrator and routing
 // leave CODEBUDDY.md and become the managed main agent selected in settings,
 // while user content in the memory file survives and stays under the cap.
-func TestInjectRoutingCodeBuddyInstallsManagedMainAgent(t *testing.T) {
+func TestInjectRoutingWorkBuddyInstallsManagedMainAgent(t *testing.T) {
 	t.Parallel()
 
 	targetDir := t.TempDir()
-	adapter, err := agents.NewAdapter(model.AgentCodeBuddy)
+	adapter, err := agents.NewAdapter(model.AgentWorkBuddy)
 	if err != nil {
 		t.Fatalf("NewAdapter error = %v", err)
 	}
@@ -977,7 +977,7 @@ func TestInjectRoutingCodeBuddyInstallsManagedMainAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := InjectRoutingWithOptions(targetDir, model.AgentCodeBuddy, RoutingOptions{}); err != nil {
+	if _, err := InjectRoutingWithOptions(targetDir, model.AgentWorkBuddy, RoutingOptions{}); err != nil {
 		t.Fatalf("InjectRouting error = %v", err)
 	}
 
@@ -1008,7 +1008,7 @@ func TestInjectRoutingCodeBuddyInstallsManagedMainAgent(t *testing.T) {
 		t.Fatalf("moved guidance survived in the memory file:\n%s", prompt)
 	}
 	if len(prompt) > 40000 {
-		t.Fatalf("memory file is %d characters, above the CodeBuddy cap", len(prompt))
+		t.Fatalf("memory file is %d characters, above the WorkBuddy cap", len(prompt))
 	}
 }
 
@@ -1024,9 +1024,9 @@ func markdownSectionAgents(t *testing.T) []model.AgentID {
 		if agent.ID == model.AgentOpenCode || agent.ID == model.AgentKilocode {
 			continue
 		}
-		if agent.ID == model.AgentCodeBuddy {
+		if agent.ID == model.AgentWorkBuddy {
 			// StrategyMarkdownSections, but the orchestrator ships as the managed
-			// main agent: CodeBuddy rejects memory files above 40,000 characters.
+			// main agent: WorkBuddy rejects memory files above 40,000 characters.
 			continue
 		}
 		if agent.ID == model.AgentConductor {
@@ -1248,13 +1248,13 @@ func TestInjectRoutingFailsClosedOnUnsafeJSONCSettings(t *testing.T) {
 }
 
 // TestOrchestratorAgentFileIsNotModelInvocable pins that the managed main
-// agent definition carries disable-model-invocation: true. CodeBuddy treats
+// agent definition carries disable-model-invocation: true. WorkBuddy treats
 // every file in agents/ as a dispatch candidate, so without the flag the
 // orchestrator is both the main thread (settings.agent) and a model-invocable
 // subagent — a role confusion the model can act on.
 func TestOrchestratorAgentFileIsNotModelInvocable(t *testing.T) {
 
-	adapter, err := agents.NewAdapter(model.AgentCodeBuddy)
+	adapter, err := agents.NewAdapter(model.AgentWorkBuddy)
 	if err != nil {
 		t.Fatal(err)
 	}

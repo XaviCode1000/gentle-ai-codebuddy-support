@@ -94,7 +94,7 @@ func TestSkillRegistryHooksWithoutSDD(t *testing.T) {
 	}{
 		{model.AgentCodex, "hooks.json", `gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$PWD" || true`, "SessionStart", ""},
 		{model.AgentClaudeCode, "settings.json", `sh -c 'gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "${CLAUDE_PROJECT_DIR:-$PWD}" || true'`, "UserPromptSubmit", `powershell -NoProfile -Command 'if (Test-Path env:CLAUDE_PROJECT_DIR) { $dir = $env:CLAUDE_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'`},
-		{model.AgentCodeBuddy, "settings.json", `sh -c 'gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`, "UserPromptSubmit", `powershell -NoProfile -Command 'if (Test-Path env:CODEBUDDY_PROJECT_DIR) { $dir = $env:CODEBUDDY_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'`},
+		{model.AgentWorkBuddy, "settings.json", `sh -c 'gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "${CODEBUDDY_PROJECT_DIR:-$PWD}" || true'`, "UserPromptSubmit", `powershell -NoProfile -Command 'if (Test-Path env:CODEBUDDY_PROJECT_DIR) { $dir = $env:CODEBUDDY_PROJECT_DIR } else { $dir = $PWD }; gentle-ai skill-registry refresh --quiet --no-gitignore --cwd "$dir"; exit 0'`},
 	} {
 		t.Run(string(tc.agent), func(t *testing.T) {
 			home := t.TempDir()
@@ -104,7 +104,7 @@ func TestSkillRegistryHooksWithoutSDD(t *testing.T) {
 			}
 			// The internal installer with an explicit plain-name token and no
 			// user-level coverage pins the command strings deterministically;
-			// the public install defers to machine state for CodeBuddy.
+			// the public install defers to machine state for WorkBuddy.
 			result, err := installSkillRegistry(home, adapter, runtime.GOOS, "gentle-ai", "")
 			if err != nil {
 				t.Fatal(err)

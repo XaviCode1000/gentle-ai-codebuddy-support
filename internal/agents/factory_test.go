@@ -72,7 +72,6 @@ func TestDefaultRegistrySupportedAgentsMatchesFactoryAgents(t *testing.T) {
 	want := []model.AgentID{
 		model.AgentAntigravity,
 		model.AgentClaudeCode,
-		model.AgentCodeBuddy,
 		model.AgentCodex,
 		model.AgentConductor,
 		model.AgentCursor,
@@ -89,6 +88,7 @@ func TestDefaultRegistrySupportedAgentsMatchesFactoryAgents(t *testing.T) {
 		model.AgentTrae,
 		model.AgentVSCodeCopilot,
 		model.AgentWindsurf,
+		model.AgentWorkBuddy,
 	}
 
 	if got := registry.SupportedAgents(); !reflect.DeepEqual(got, want) {

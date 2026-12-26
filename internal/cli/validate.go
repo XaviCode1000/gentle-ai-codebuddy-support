@@ -243,7 +243,7 @@ func defaultAgentsFromDetection(detection system.DetectionResult) []model.AgentI
 			continue
 		}
 
-		switch strings.TrimSpace(state.Agent) {
+		switch string(model.NormalizeAgentID(model.AgentID(strings.TrimSpace(state.Agent)))) {
 		case string(model.AgentClaudeCode):
 			agents = append(agents, model.AgentClaudeCode)
 		case string(model.AgentOpenCode):
@@ -278,8 +278,8 @@ func defaultAgentsFromDetection(detection system.DetectionResult) []model.AgentI
 			agents = append(agents, model.AgentTrae)
 		case string(model.AgentHermes):
 			agents = append(agents, model.AgentHermes)
-		case string(model.AgentCodeBuddy):
-			agents = append(agents, model.AgentCodeBuddy)
+		case string(model.AgentWorkBuddy):
+			agents = append(agents, model.AgentWorkBuddy)
 		}
 	}
 
@@ -316,7 +316,7 @@ func asAgentIDs(values []string) ([]model.AgentID, error) {
 
 	agents := make([]model.AgentID, 0, len(values))
 	for _, value := range values {
-		id := model.AgentID(value)
+		id := model.NormalizeAgentID(model.AgentID(value))
 		if _, ok := allowed[id]; !ok {
 			return nil, fmt.Errorf("unsupported agent %q (valid: %s)", value, strings.Join(names, ", "))
 		}

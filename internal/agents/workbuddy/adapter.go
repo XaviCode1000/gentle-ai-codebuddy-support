@@ -1,4 +1,4 @@
-package codebuddy
+package workbuddy
 
 import (
 	"context"
@@ -36,7 +36,7 @@ func NewAdapter() *Adapter {
 // --- Identity ---
 
 func (a *Adapter) Agent() model.AgentID {
-	return model.AgentCodeBuddy
+	return model.AgentWorkBuddy
 }
 
 func (a *Adapter) Tier() model.SupportTier {
@@ -65,7 +65,7 @@ func (a *Adapter) Detect(_ context.Context, homeDir string) (bool, string, strin
 // --- Installation ---
 
 func (a *Adapter) CapabilityManifest() capabilitymanifest.AgentCapabilityManifest {
-	return capabilitymanifest.MustForAgent(model.AgentCodeBuddy)
+	return capabilitymanifest.MustForAgent(model.AgentWorkBuddy)
 }
 
 func (a *Adapter) InstallCommand(profile system.PlatformProfile) ([][]string, error) {
@@ -87,7 +87,7 @@ func (a *Adapter) SystemPromptDir(homeDir string) string {
 	return ConfigPath(homeDir)
 }
 
-// SystemPromptFile returns ~/.codebuddy/CODEBUDDY.md, CodeBuddy's instruction
+// SystemPromptFile returns ~/.codebuddy/CODEBUDDY.md, WorkBuddy's instruction
 // file, managed with the same markdown-section markers as Claude Code.
 func (a *Adapter) SystemPromptFile(homeDir string) string {
 	return filepath.Join(ConfigPath(homeDir), "CODEBUDDY.md")
@@ -113,10 +113,10 @@ func (a *Adapter) MCPStrategy() model.MCPStrategy {
 
 // --- MCP ---
 
-// MCPConfigPath returns ~/.codebuddy/.mcp.json, the user-scope MCP file
-// CodeBuddy reads (JSONC). Project scope uses <project>/.mcp.json.
+// MCPConfigPath returns ~/.codebuddy/mcp.json, the user-scope MCP file
+// WorkBuddy reads (same mcpServers shape as the project-level .mcp.json).
 func (a *Adapter) MCPConfigPath(homeDir string, _ string) string {
-	return filepath.Join(ConfigPath(homeDir), ".mcp.json")
+	return filepath.Join(ConfigPath(homeDir), "mcp.json")
 }
 
 // --- Optional capabilities ---
@@ -138,7 +138,7 @@ func (a *Adapter) CommandsDir(homeDir string) string {
 }
 
 // OrchestratorAgentName is the managed main agent that carries Gentle AI's
-// orchestrator instructions. CodeBuddy applies an agent's system prompt to the
+// orchestrator instructions. WorkBuddy applies an agent's system prompt to the
 // main thread through settings.json `agent`, and agent files have no memory
 // size cap, unlike CODEBUDDY.md (40,000 characters).
 const OrchestratorAgentName = "gentle-ai-orchestrator"
@@ -154,7 +154,7 @@ func (a *Adapter) OrchestratorAgentFile(dir string) string {
 
 // --- Sub-agent support ---
 //
-// CodeBuddy loads agent files from ~/.codebuddy/agents/*.md, with the same
+// WorkBuddy loads agent files from ~/.codebuddy/agents/*.md, with the same
 // markdown+frontmatter shape as Claude Code. Delegation happens through the
 // native `Agent` tool.
 

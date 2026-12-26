@@ -11,11 +11,11 @@ import (
 )
 
 // InstallRetainedClaudeHooks installs review and telemetry hooks independently
-// of SDD. It serves Claude Code and CodeBuddy Code: both read the same hooks
-// shape from settings.json, with one schema difference — CodeBuddy's async
+// of SDD. It serves Claude Code and WorkBuddy Code: both read the same hooks
+// shape from settings.json, with one schema difference — WorkBuddy's async
 // hooks take an `asyncTimeout` key where Claude takes `timeout`.
 //
-// CodeBuddy commands bake the binary token resolved by HookBinaryFor, so the
+// WorkBuddy commands bake the binary token resolved by HookBinaryFor, so the
 // hooks reach the gentle-ai build that carried the installed agent support
 // even when a PATH lookup would resolve to an older global install. Claude
 // keeps plain PATH resolution.
@@ -25,11 +25,11 @@ func InstallRetainedClaudeHooks(homeDir string, adapter agents.Adapter) (Result,
 
 func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, userSettingsPath string) (Result, error) {
 	agent := adapter.Agent()
-	if agent != model.AgentClaudeCode && agent != model.AgentCodeBuddy {
+	if agent != model.AgentClaudeCode && agent != model.AgentWorkBuddy {
 		return Result{}, nil
 	}
 	asyncTimeoutKey := "timeout"
-	if agent == model.AgentCodeBuddy {
+	if agent == model.AgentWorkBuddy {
 		asyncTimeoutKey = "asyncTimeout"
 	}
 	path := adapter.SettingsPath(homeDir)
@@ -63,19 +63,19 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 	}
 	telemetryRuntime := "claude"
 	binaryToken := "gentle-ai"
-	if agent == model.AgentCodeBuddy {
+	if agent == model.AgentWorkBuddy {
 		telemetryRuntime = "codebuddy"
 		binaryToken = hookCommandToken(binary)
 	}
 	command := binaryToken + " review stop-hook --agent " + string(agent)
 	telemetryCommand := binaryToken + " telemetry runtime " + telemetryRuntime + " --json"
-	// CodeBuddy loads user and project settings, so when the user level
+	// WorkBuddy loads user and project settings, so when the user level
 	// already manages a family the workspace copy is a duplicate the host
 	// would execute twice: defer to the user level and clean the workspace
 	// copy instead of writing a new one. Claude keeps per-scope hooks because
 	// its plain-name commands are portable across machines.
 	covered := map[string]bool{}
-	if agent == model.AgentCodeBuddy && userSettingsPath != "" && !sameCleanPath(path, userSettingsPath) {
+	if agent == model.AgentWorkBuddy && userSettingsPath != "" && !sameCleanPath(path, userSettingsPath) {
 		if userData, readErr := os.ReadFile(userSettingsPath); readErr == nil {
 			if userRoot, decodeErr := decodeHookSettings(userData); decodeErr == nil {
 				covered = userLevelManagesFamilies(userRoot, []string{"review", "telemetry"})
@@ -94,7 +94,7 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 		{"Stop", "", telemetryCommand, 5, true, "telemetry"},
 	}
 	changed := false
-	if binaryToken != "gentle-ai" || len(covered) > 0 {
+	if binaryToken != "gentle-ai" || len(covered) > 0 || agent == model.AgentWorkBuddy {
 		// Retire managed review and telemetry hooks this install should not
 		// keep: another binary token's copies, and — under user-level
 		// coverage — every workspace copy of a covered family.
@@ -111,7 +111,7 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 					}
 				}
 				if binaryToken == "gentle-ai" {
-					return false
+					return agent == model.AgentWorkBuddy && hookInvocationBody(cmd) == legacyCodeBuddyReviewStopHookCommand
 				}
 				return !canonical[cmd] &&
 					(IsManagedHookFamily(cmd, "review") || IsManagedHookFamily(cmd, "telemetry"))
@@ -141,7 +141,7 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 		hook := map[string]any{"type": "command", "command": e.command, "timeout": e.timeout}
 		if e.async {
 			hook["async"] = true
-			// CodeBuddy's async protocol names the bound `asyncTimeout`; the
+			// WorkBuddy's async protocol names the bound `asyncTimeout`; the
 			// generic `timeout` above is retained for Claude's schema.
 			hook[asyncTimeoutKey] = e.timeout
 		}

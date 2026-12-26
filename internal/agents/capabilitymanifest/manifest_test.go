@@ -226,7 +226,7 @@ func TestEveryManifestKeepsWorkRoutingDormantAndHashesCanonically(t *testing.T) 
 		model.AgentTrae:          "sha256:6ee937b8a1a35f51dcb8db6d90b9f05a52b651cedff9d323dede48d9c4a3fde8",
 		model.AgentVSCodeCopilot: "sha256:cc800f1eca6d5ea36ae83ae4fd43b59223093196970bdfee59096c60fe22fffe",
 		model.AgentWindsurf:      "sha256:2ccb52ebf0926b16f39f59e3df4bbf392c7bdd7fcc76dfb38ee758574be3ad00",
-		model.AgentCodeBuddy:     "sha256:f63db6b9ea92f1115c2ba6f0e80d84382bcd7e57d0039081f08fe523e365e190",
+		model.AgentWorkBuddy:     "sha256:5f5008c9528fa7614c15f7b5d1d40851d3f7919a12a2922bece90e93d7c1c917",
 	}
 
 	for agent, wantDigest := range wantManifestDigests {
@@ -245,7 +245,7 @@ func TestEveryManifestKeepsWorkRoutingDormantAndHashesCanonically(t *testing.T) 
 			if manifest.Advertises(ContractWorkRoutingV1) {
 				t.Fatal("work-routing must remain unadvertised before final activation")
 			}
-			wantImmutableExecutor := agent == model.AgentClaudeCode || agent == model.AgentCodeBuddy || agent == model.AgentOpenCode || agent == model.AgentCodex || agent == model.AgentPi
+			wantImmutableExecutor := agent == model.AgentClaudeCode || agent == model.AgentWorkBuddy || agent == model.AgentOpenCode || agent == model.AgentCodex || agent == model.AgentPi
 			if got := manifest.Advertises(ContractImmutableReviewExecutorV1); got != wantImmutableExecutor {
 				t.Fatalf("immutable reviewer execution advertised = %t, want %t", got, wantImmutableExecutor)
 			}
@@ -320,7 +320,7 @@ func TestEveryManifestDigestStaysByteStable(t *testing.T) {
 		model.AgentTrae:          "sha256:6ee937b8a1a35f51dcb8db6d90b9f05a52b651cedff9d323dede48d9c4a3fde8",
 		model.AgentVSCodeCopilot: "sha256:cc800f1eca6d5ea36ae83ae4fd43b59223093196970bdfee59096c60fe22fffe",
 		model.AgentWindsurf:      "sha256:2ccb52ebf0926b16f39f59e3df4bbf392c7bdd7fcc76dfb38ee758574be3ad00",
-		model.AgentCodeBuddy:     "sha256:f63db6b9ea92f1115c2ba6f0e80d84382bcd7e57d0039081f08fe523e365e190",
+		model.AgentWorkBuddy:     "sha256:5f5008c9528fa7614c15f7b5d1d40851d3f7919a12a2922bece90e93d7c1c917",
 	}
 	wantNonPiDigests[model.AgentGitHubCopilotCLI] = "sha256:fbb2c100b08f1e5e1f8923dcc7d439f7fce516111d3b19081a9f216b8295ca01"
 
@@ -359,7 +359,7 @@ func TestReviewTransportAdvertisementIsClosedCatalogSet(t *testing.T) {
 		t.Run(string(agent.ID), func(t *testing.T) {
 			manifest := MustForAgent(agent.ID)
 			want := agent.ID == model.AgentClaudeCode ||
-				agent.ID == model.AgentCodeBuddy ||
+				agent.ID == model.AgentWorkBuddy ||
 				agent.ID == model.AgentOpenCode ||
 				agent.ID == model.AgentCodex ||
 				agent.ID == model.AgentPi

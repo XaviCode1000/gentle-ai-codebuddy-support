@@ -1,6 +1,6 @@
 # Agent Teams Lite — Orchestrator Instructions
 
-Bind this to the CodeBuddy orchestrator rule only. Do NOT apply it to delegated workers.
+Bind this to the WorkBuddy orchestrator rule only. Do NOT apply it to delegated workers.
 
 ## Agent Teams Orchestrator
 
@@ -46,7 +46,7 @@ Core principle: **does this inflate the parent context without need?** If yes, u
 | Focused test and suite of the change being made | ✅ once each | — |
 | High-risk change, or long suites, builds, installs, or native review actions of a large task | — | ✅ independent verifier or fresh per-action worker |
 
-Use CodeBuddy's native Agent mechanism for delegated-direct work. Summarize any needed handoff explicitly.
+Use WorkBuddy's native Agent mechanism for delegated-direct work. Summarize any needed handoff explicitly.
 
 `odd-explorer`, `odd-worker`, and `odd-verify` are worker classes, not installed named agents. Follow the Claude ODD worker assignments table for Agent tool `model` and `effort`, including when to omit `effort`.
 
@@ -80,7 +80,7 @@ These are parent-orchestrator routing boundaries. Each trigger holds only when i
 - For a trivial passive documentation-only edit, structural readback is the complete proportional check; do not open a separate semantic-verification or heavy review ceremony.
 - If an applicable verifier is unavailable, preserve the typed unavailable result; never invent PASS, retry indefinitely, or escalate into extra ceremony.
 - A failed check is diagnosed, fixed and rerun within its limits. An applicable quick check runs once. Long or very-long work gets one cost/side-effect forecast before launch. Continuity and missing proof follow the ODD Close (step 7).
-- Functional proof and adversarial review both project as **Checking**. One immutable candidate permits at most one scoped correction; there is no loop-until-clean behavior.
+- Functional proof and adversarial review both project as **Checking**. One immutable candidate permits at most one scoped correction; further corrections follow **Correction bounds**.
 - Commit, push, PR, direct-main, emergency, and release gates are informational and unmanaged; ordinary repository policy decides delivery and they never reopen review for unchanged content.
 
 #### Review Execution Contract
@@ -99,3 +99,15 @@ The canonical native bounded-review contract is injected from the shared provide
 ### Skill Registry Protocol
 
 {{GENTLE_AI_ODD_SECTION:Skill Registry Protocol}}
+
+### WorkBuddy Code 5.0 Native Capabilities
+
+WorkBuddy Code 5.0 ships native capabilities that Gentle AI leaves intact; use them alongside the ODD gates, never as a replacement for them.
+
+- `/goal <condition>` registers a session-level completion goal backed by a prompt Stop hook. Use it only for a concrete, verifiable end state, keep ODD exploration, verification and review as the definition of done, and clear it with `/goal clear` when the task ends.
+- Fork, Steer and `/btw` transform the conversation; they never change authorized edit surfaces or skip an ODD gate.
+- Browser Use and CDP let you validate UI work yourself before claiming an outcome. Record the evidence and never use them to replace required tests.
+- WorkBuddy Code 5.0's security policies and sandbox decide which commands and edits run without confirmation. Do not disable them or work around a refusal: ask the operator when an operation needs approval, and keep the Gentle AI secret and destructive-command deny rules in place.
+- Sub-agents dispatch through the `Agent` tool; MCP tools require explicit `mcp__<server>__<tool>` names.
+- Agent frontmatter uses `effort` (`minimal|low|medium|high|xhigh|max`); `reasoningEffort` is deprecated, and `skillOverrides` replaces `disabledSkillsByPath`.
+

@@ -110,7 +110,8 @@ https://github.com/user-attachments/assets/6d2bc422-a4dd-4ecf-a04b-fcd3bea7fea9
 <strong><a href="docs/agents.md#windsurf">Windsurf</a></strong> ·
 <strong><a href="docs/agents.md#openclaw">OpenClaw</a></strong> ·
 <strong><a href="docs/agents.md#trae">Trae</a></strong> ·
-<strong><a href="docs/agents.md#conductor">Conductor</a></strong>
+<strong><a href="docs/agents.md#conductor">Conductor</a></strong> ·
+<strong><a href="docs/agents.md#workbuddy">WorkBuddy Code</a></strong>
 
 <sub>17 integrations · native configuration · <a href="docs/agents.md">compare capabilities →</a></sub>
 
@@ -329,6 +330,7 @@ Then use your agent normally. Your configs are snapshotted before every write, a
 | **[Engram](docs/engram.md)** · **[Components](docs/components.md)** | Memory commands, skills, presets and personas |
 | **[Contributing](CONTRIBUTING.md)** · **[Codebase Guide](docs/CODEBASE-GUIDE.md)** | Extend or contribute |
 | **[Telemetry](docs/telemetry.md)** | What we count, and how to turn it off |
+| **[Code signing policy](docs/code-signing-policy.md)** · **[Privacy](docs/privacy.md)** | Who approves signed Windows releases, and what Gentle AI sends over the network |
 
 <div align="right"><a href="#top">Back to top</a></div>
 

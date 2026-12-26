@@ -55,11 +55,11 @@ func InjectAtSettingsPath(homeDir, targetDir string, adapter agents.Adapter, sel
 	case model.StrategyMergeIntoSettings:
 		return injectMergeIntoSettings(targetDir, adapter, selectedSettingsPath)
 	case model.StrategyMCPConfigFile:
-		// CodeBuddy reads project-scoped MCP servers from <project>/.mcp.json,
-		// not from <project>/.codebuddy/.mcp.json (that path only exists at user
-		// scope, ~/.codebuddy/.mcp.json). MCPConfigPath cannot express this
-		// because it only receives the target directory.
-		if adapter.Agent() == model.AgentCodeBuddy && targetDir != homeDir {
+		// WorkBuddy reads project-scoped MCP servers from <project>/.mcp.json,
+		// not from <project>/.codebuddy/mcp.json (the global file is
+		// ~/.codebuddy/mcp.json). MCPConfigPath cannot express this because it
+		// only receives the target directory.
+		if adapter.Agent() == model.AgentWorkBuddy && targetDir != homeDir {
 			return injectWorkspaceMCPJSON(targetDir, adapter)
 		}
 		return injectMCPConfigFile(targetDir, adapter)
@@ -233,7 +233,7 @@ func injectOpenClawMergeIntoSettings(settingsPath string) (InjectionResult, erro
 	if entry, exists := context7Entry(root, "mcp", "servers"); exists && !legacy && !isManagedContext7Entry(entry) {
 		return InjectionResult{Files: []string{settingsPath}}, nil
 	}
-	normalized, err := migrateOpenClawLegacyMCPServers(baseJSON)
+	normalized, err := migrateOpenClawLegacyMCPServers(settingsPath, baseJSON)
 	if err != nil {
 		return InjectionResult{}, err
 	}
@@ -251,8 +251,8 @@ func injectOpenClawMergeIntoSettings(settingsPath string) (InjectionResult, erro
 	return InjectionResult{Changed: settingsWrite.Changed, Files: []string{settingsPath}}, nil
 }
 
-func migrateOpenClawLegacyMCPServers(baseJSON []byte) ([]byte, error) {
-	normalized, err := filemerge.MergeJSONObjects(baseJSON, []byte("{}"))
+func migrateOpenClawLegacyMCPServers(settingsPath string, baseJSON []byte) ([]byte, error) {
+	normalized, err := filemerge.MergeJSONObjectsForPath(settingsPath, baseJSON, []byte("{}"))
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +319,7 @@ func injectClaudeUserConfig(homeDir string, adapter agents.Adapter) (InjectionRe
 }
 
 // injectWorkspaceMCPJSON registers Context7 in <project-root>/.mcp.json, the
-// file Claude Code and CodeBuddy load project-scoped MCP servers from. The merge
+// file Claude Code and WorkBuddy load project-scoped MCP servers from. The merge
 // preserves unrelated servers and any other top-level config the user authored,
 // and a backup is already snapshotted by the installer before this step runs.
 // It also removes the inert mcpServers block the legacy workspace path wrote
