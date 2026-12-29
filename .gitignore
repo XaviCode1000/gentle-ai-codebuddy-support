@@ -41,3 +41,6 @@ dist/
 # Python
 __pycache__/
 *.pyc
+
+# Sandbox image build staging
+build/

@@ -1,0 +1,7 @@
+# Sandbox image build context exclusions
+.git
+node_modules
+e2e
+bench
+results.json
+build
