@@ -527,6 +527,13 @@ func (s *Service) buildPlan(agentIDs []model.AgentID, componentIDs []model.Compo
 			adapter, _ := s.registry.Get(agentID)
 			var path string
 			switch agentID {
+			case model.AgentAntigravity:
+				for _, asset := range agenthooks.AntigravityODDPaths(s.homeDir) {
+					backupTargets[asset] = struct{}{}
+					op := removeManagedAntigravityPluginAsset(asset, agenthooks.RemoveAntigravityODDAsset)
+					op.agents = []model.AgentID{agentID}
+					operationsByKey[operationKey(op)] = op
+				}
 			case model.AgentClaudeCode:
 				path = adapter.SettingsPath(s.homeDir)
 			case model.AgentCodex:
@@ -534,7 +541,7 @@ func (s *Service) buildPlan(agentIDs []model.AgentID, componentIDs []model.Compo
 			}
 			if path != "" {
 				backupTargets[path] = struct{}{}
-				op := rewriteSkillRegistryHook(path)
+				op := rewriteSkillRegistryHook(path, agentID)
 				op.agents = []model.AgentID{agentID}
 				key := operationKey(op)
 				if existing, ok := operationsByKey[key]; ok {
@@ -1601,11 +1608,11 @@ func engramOperations(adapter agents.Adapter, homeDir string) []operation {
 			// moved to the shared config root; a legacy copy that was never
 			// migrated is retired the same way.
 			for _, asset := range engram.AntigravityPluginAssetPaths(homeDir) {
-				ops = append(ops, removeManagedAntigravityPluginAsset(asset))
+				ops = append(ops, removeManagedAntigravityPluginAsset(asset, engram.RemoveManagedAntigravityPluginAsset))
 			}
 			ops = append(ops, removeDirIfEmpty(engram.AntigravityPluginDir(homeDir)))
 			for _, asset := range engram.AntigravityLegacyPluginAssetPaths(homeDir) {
-				ops = append(ops, removeManagedAntigravityPluginAsset(asset))
+				ops = append(ops, removeManagedAntigravityPluginAsset(asset, engram.RemoveManagedAntigravityPluginAsset))
 			}
 			ops = append(ops, removeDirIfEmpty(engram.AntigravityLegacyPluginDir(homeDir)))
 		}
@@ -1851,7 +1858,7 @@ func rewriteClaudeUserConfig(homeDir string, jsonPaths ...jsonPath) operation {
 	}
 }
 
-func rewriteSkillRegistryHook(path string) operation {
+func rewriteSkillRegistryHook(path string, agent model.AgentID) operation {
 	return operation{
 		typeID: opRewriteFile,
 		path:   path,
@@ -1863,7 +1870,7 @@ func rewriteSkillRegistryHook(path string) operation {
 				}
 				return false, false, fmt.Errorf("read skill-registry hook config %q: %w", path, err)
 			}
-			updated, changed, err := removeSkillRegistryHook(raw)
+			updated, changed, err := removeSkillRegistryHook(raw, agent)
 			if err != nil {
 				return false, false, fmt.Errorf("clean skill-registry hook %q: %w", path, err)
 			}
@@ -1898,7 +1905,7 @@ func managedRetainedHookCommand(cmd string) bool {
 // removeSkillRegistryHook removes the managed hook commands. Strict JSON is
 // re-encoded; JSONC keeps every byte outside the hooks value and refuses,
 // rather than normalizes, hooks spelled with escapes or holding comments.
-func removeSkillRegistryHook(raw []byte) ([]byte, bool, error) {
+func removeSkillRegistryHook(raw []byte, agent model.AgentID) ([]byte, bool, error) {
 	strict := json.Valid(raw)
 	root := map[string]any{}
 	if strict {
@@ -1921,9 +1928,15 @@ func removeSkillRegistryHook(raw []byte) ([]byte, bool, error) {
 		events = append(events, event)
 	}
 	changed := false
-	for _, hookKey := range []string{"UserPromptSubmit", "SessionStart", "Stop", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd"} {
+	retainedEvents := []string{"UserPromptSubmit", "SessionStart", "Stop", "SubagentStop", "PreToolUse", "PostToolUse", "SessionEnd"}
+	claude := agent == model.AgentClaudeCode
+	for _, hookKey := range events {
+		retained := slices.Contains(retainedEvents, hookKey)
+		if !retained && !claude {
+			continue
+		}
 		entries, ok := hooksMap[hookKey].([]any)
-		if !ok {
+		if !ok || (claude && len(entries) == 0) {
 			continue
 		}
 		keptEntries := make([]any, 0, len(entries))
@@ -1934,7 +1947,7 @@ func removeSkillRegistryHook(raw []byte) ([]byte, bool, error) {
 				continue
 			}
 			hooks, ok := entryMap["hooks"].([]any)
-			if !ok {
+			if !ok || (claude && len(hooks) == 0) {
 				keptEntries = append(keptEntries, entry)
 				continue
 			}
@@ -1942,7 +1955,9 @@ func removeSkillRegistryHook(raw []byte) ([]byte, bool, error) {
 			for _, hook := range hooks {
 				hookMap, ok := hook.(map[string]any)
 				cmd, _ := hookMap["command"].(string)
-				if ok && managedRetainedHookCommand(cmd) {
+				ownedClaude := claude && (agenthooks.OwnsMomentumEntry(agent, hookKey, hookMap, entryMap) ||
+					agenthooks.OwnsClaudeODDEntry(hookKey, hookMap, entryMap))
+				if ok && ((retained && managedRetainedHookCommand(cmd)) || ownedClaude) {
 					changed = true
 					continue
 				}
@@ -2198,12 +2213,12 @@ func guardManagedContext7Entry(op operation) operation {
 	return op
 }
 
-func removeManagedAntigravityPluginAsset(path string) operation {
+func removeManagedAntigravityPluginAsset(path string, remove func(string) (bool, error)) operation {
 	return operation{
 		typeID: opRemoveFile,
 		path:   path,
 		apply: func(path string) (bool, bool, error) {
-			removed, err := engram.RemoveManagedAntigravityPluginAsset(path)
+			removed, err := remove(path)
 			return removed, removed, err
 		},
 	}

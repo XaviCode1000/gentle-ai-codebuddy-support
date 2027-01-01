@@ -10,20 +10,32 @@ import (
 	"github.com/gentleman-programming/gentle-ai/v5/internal/model"
 )
 
-// InstallRetainedClaudeHooks installs review and telemetry hooks independently
-// of SDD. It serves Claude Code and WorkBuddy Code: both read the same hooks
-// shape from settings.json, with one schema difference — WorkBuddy's async
-// hooks take an `asyncTimeout` key where Claude takes `timeout`.
-//
-// WorkBuddy commands bake the binary token resolved by HookBinaryFor, so the
-// hooks reach the gentle-ai build that carried the installed agent support
-// even when a PATH lookup would resolve to an older global install. Claude
-// keeps plain PATH resolution.
+// InstallRetainedClaudeHooks installs global review, telemetry, Momentum and ODD hooks.
+// It serves Claude Code and WorkBuddy Code: both read the same hooks shape from
+// settings.json, with one schema difference — WorkBuddy's async hooks take an
+// `asyncTimeout` key where Claude takes `timeout`. WorkBuddy commands bake the
+// binary token resolved by HookBinaryFor, so the hooks reach the gentle-ai build
+// that carried the installed agent support even when a PATH lookup would resolve
+// to an older global install. Claude keeps plain PATH resolution.
 func InstallRetainedClaudeHooks(homeDir string, adapter agents.Adapter) (Result, error) {
-	return installRetainedClaudeHooks(homeDir, adapter, HookBinaryFor(runtime.GOOS), userLevelSettingsPath(adapter))
+	return installClaudeHooks(homeDir, adapter, true)
+}
+
+// InstallWorkspaceClaudeHooks keeps review and telemetry local. Momentum is global
+// because uninstall has no record of which workspaces it may safely edit.
+func InstallWorkspaceClaudeHooks(workspaceDir string, adapter agents.Adapter) (Result, error) {
+	return installClaudeHooks(workspaceDir, adapter, false)
+}
+
+func installClaudeHooks(homeDir string, adapter agents.Adapter, global bool) (Result, error) {
+	return installClaudeHooksWith(homeDir, adapter, global, HookBinaryFor(runtime.GOOS), userLevelSettingsPath(adapter))
 }
 
 func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, userSettingsPath string) (Result, error) {
+	return installClaudeHooksWith(homeDir, adapter, false, binary, userSettingsPath)
+}
+
+func installClaudeHooksWith(homeDir string, adapter agents.Adapter, global bool, binary, userSettingsPath string) (Result, error) {
 	agent := adapter.Agent()
 	if agent != model.AgentClaudeCode && agent != model.AgentWorkBuddy {
 		return Result{}, nil
@@ -52,6 +64,9 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 	root, err := decodeHookSettings(data)
 	if err != nil {
 		return Result{}, fmt.Errorf("parse Claude settings %q: %w", path, err)
+	}
+	if root == nil {
+		return Result{}, fmt.Errorf("Claude settings %q must be an object", path)
 	}
 	raw, exists := root["hooks"]
 	hooks, ok := raw.(map[string]any)
@@ -148,10 +163,54 @@ func installRetainedClaudeHooks(homeDir string, adapter agents.Adapter, binary, 
 		hooks[e.key] = append(list, map[string]any{"matcher": e.matcher, "hooks": []any{hook}})
 		changed = true
 	}
+	preserveEnv := false
+	if global {
+		momentumChanged, err := appendMomentumHooks(hooks, adapter.Agent())
+		if err != nil {
+			return Result{}, fmt.Errorf("Claude settings %q: %w", path, err)
+		}
+		changed = changed || momentumChanged
+		oddChanged, err := appendClaudeODD(hooks)
+		if err != nil {
+			return Result{}, fmt.Errorf("Claude settings %q: %w", path, err)
+		}
+		changed = changed || oddChanged
+
+		const todoTools = "CLAUDE_CODE_ENABLE_TODO_TOOLS"
+		raw, exists := root["env"]
+		env, ok := raw.(map[string]any)
+		if exists && !ok {
+			return Result{}, fmt.Errorf("Claude settings %q has unsupported env shape: want object", path)
+		}
+		if _, set := env[todoTools]; !set {
+			if exists {
+				data, err = filemerge.InsertJSONCStringMember(data, "env", todoTools, "1")
+			} else {
+				data, err = filemerge.MergeOpenCodeJSONCObjects(data, []byte(`{"env":{"`+todoTools+`":"1"}}`))
+			}
+			if err != nil {
+				return Result{}, fmt.Errorf("rewrite Claude settings %q: %w", path, err)
+			}
+			preserveEnv = exists
+			if !exists {
+				root, err = decodeHookSettings(data)
+				if err != nil {
+					return Result{}, fmt.Errorf("parse updated Claude settings %q: %w", path, err)
+				}
+			}
+			changed = true
+		}
+	}
 	if !changed {
 		return Result{Files: []string{path}}, nil
 	}
-	out, err := encodeHookSettings(data, root, hooks)
+	var out []byte
+	if preserveEnv {
+		// Keep the original env spelling even in strict JSON.
+		out, err = encodeJSONCHookSettings(data, hooks)
+	} else {
+		out, err = encodeHookSettings(data, root, hooks)
+	}
 	if err != nil {
 		return Result{}, fmt.Errorf("rewrite Claude settings %q: %w", path, err)
 	}

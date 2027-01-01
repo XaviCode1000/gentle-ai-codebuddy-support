@@ -2089,12 +2089,25 @@ func (s agentRoutingGuidanceStep) Run() error {
 	if adapter.Agent() == model.AgentClaudeCode || adapter.Agent() == model.AgentWorkBuddy {
 		hookRoot = ResolveAgentConfigDir(s.scope, s.homeDir, s.workspaceDir)
 	}
-	retainedHooks, err := agenthooks.InstallRetainedClaudeHooks(hookRoot, adapter)
+	installClaudeHooks := agenthooks.InstallRetainedClaudeHooks
+	if s.scope == ScopeWorkspace {
+		installClaudeHooks = agenthooks.InstallWorkspaceClaudeHooks
+	}
+	retainedHooks, err := installClaudeHooks(hookRoot, adapter)
 	if err != nil {
 		return fmt.Errorf("install retained Claude hooks for %q: %w", s.agent, err)
 	}
 	if s.changedFiles != nil && retainedHooks.Changed {
 		*s.changedFiles = append(*s.changedFiles, retainedHooks.Files...)
+	}
+	if s.agent == model.AgentAntigravity && s.scope == ScopeGlobal {
+		odd, err := agenthooks.InstallAntigravityODD(s.homeDir)
+		if err != nil {
+			return fmt.Errorf("install Antigravity ODD hooks: %w", err)
+		}
+		if s.changedFiles != nil && odd.Changed {
+			*s.changedFiles = append(*s.changedFiles, odd.Files...)
+		}
 	}
 	telemetryHooks, err := agenthooks.InstallCodexTelemetry(s.homeDir, adapter)
 	if err != nil {
@@ -4423,6 +4436,9 @@ func routingGuidancePathsWithClaudeModules(homeDir, workspaceDir string, scope I
 			continue
 		}
 		paths = append(paths, routing...)
+		if adapter.Agent() == model.AgentAntigravity && scope == ScopeGlobal {
+			paths = append(paths, agenthooks.AntigravityODDPaths(homeDir)...)
+		}
 		if adapter.Agent() == model.AgentOpenCode && options.SettingsPath != "" {
 			paths = append(paths, opencodedefault.OwnershipPath(options.SettingsPath))
 		}

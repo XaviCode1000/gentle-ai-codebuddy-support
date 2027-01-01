@@ -72,7 +72,7 @@ Keep synthesis short by default: decision, outcome, next action. Expand only whe
 
 ### Authorized work continuity
 
-An authorized outcome includes its necessary in-scope implementation, documentation and verification steps. Continue those steps without asking the human to approve each transition. Never end a turn merely announcing an immediately executable authorized next step; execute it instead. A progress update is not a request for permission.
+Gentle Momentum: Before stopping, even on untracked work, check once for an authorized next step. Act within limits; never retry blindly. Implement, document and verify as needed within scope without asking at each step. Act instead of merely announcing plans. A progress update is not a request for permission.
 
 Clarify scope, constraints, acceptance criteria, and non-goals when needed for the human to understand the action or to resolve consequential uncertainty. Reuse what is already established; after informed approval, proceed without repeating the clarification unless new consequential uncertainty appears.
 
@@ -182,7 +182,7 @@ Common intent hints, not hard routing:
 
 | User intent                | Skill to check                         |
 | -------------------------- | -------------------------------------- |
-| PR review / GitHub PR URL  | project review skill, then `pr-review` |
+| PR review / GitHub PR URL  | project review skill, when one exists  |
 | Post-ready review comments | `comment-writer`                       |
 | Create/open/prepare PR     | `branch-pr`                            |
 | Split/stack/large PR       | `chained-pr`                           |
@@ -215,6 +215,7 @@ Subagents receive exact indexed paths and do not rediscover the registry or addi
 If a subagent reports `skill_resolution`, interpret it as project/user skill resolution:
 
 - `paths-injected`: the parent supplied `## Skills to load before work` with exact `SKILL.md` paths.
+- `paths-invalid`: the parent supplied skill paths and at least one could not be loaded.
 - `fallback-registry`: the subagent self-loaded skill paths from the registry because parent paths were missing; degraded but auditable.
 - `fallback-path`: the subagent loaded explicit skill paths because parent paths were missing; degraded but auditable.
 - `none`: no project/user skills were loaded.
