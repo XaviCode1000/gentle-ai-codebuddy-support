@@ -3,7 +3,7 @@
 #   podman build -f Containerfile -t gentle-ai-codebuddy:latest build/sandbox-context
 FROM quay.io/fedora/fedora:45
 
-RUN dnf install -y --setopt=install_weak_deps=False nodejs npm git \
+RUN dnf install -y --setopt=install_weak_deps=False nodejs26 nodejs26-full-i18n npm git \
     && dnf clean all
 
 RUN groupadd -g 1000 xavi \
