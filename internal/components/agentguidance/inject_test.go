@@ -1280,7 +1280,10 @@ func TestOrchestratorAgentFileIsNotModelInvocable(t *testing.T) {
 	if !strings.Contains(string(content), "disable-model-invocation: true") {
 		t.Fatalf("orchestrator agent must not be a model dispatch candidate:\n%s", content)
 	}
-	if !strings.Contains(string(content), "model: inherit") || !strings.Contains(string(content), "name: gentle-ai-orchestrator") {
+	if !strings.Contains(string(content), "mainAgent: true") {
+		t.Fatalf("orchestrator agent must be a main-agent preset to keep the Agent tool:\n%s", content)
+	}
+	if strings.Contains(string(content), "model: inherit") || !strings.Contains(string(content), "name: gentle-ai-orchestrator") {
 		t.Fatalf("orchestrator frontmatter damaged:\n%s", content)
 	}
 	raw, err := os.ReadFile(delivery.paths[1])

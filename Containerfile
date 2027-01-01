@@ -10,7 +10,7 @@ RUN groupadd -g 1000 xavi \
     && useradd -u 1000 -g xavi -m -s /bin/bash xavi
 
 RUN npm install -g \
-        @tencent-ai/codebuddy-code@2.192.0 \
+        @tencent-ai/codebuddy-code@2.193.0 \
         @colbymchenry/codegraph@1.6.7 \
     && npm cache clean --force
 
@@ -18,7 +18,8 @@ USER xavi
 ENV HOME=/home/xavi \
     PATH=/home/xavi/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     GENTLE_AI_HOME=/home/xavi/.gentle-ai-workbuddy \
-    LANG=C.UTF-8
+    LANG=C.UTF-8 \
+    DISABLE_AUTOUPDATER=1
 
 RUN mkdir -p /home/xavi/.local/bin \
              /home/xavi/.local/share \

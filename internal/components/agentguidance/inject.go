@@ -535,7 +535,7 @@ func injectOrchestratorAgent(delivery routingDelivery, merge guidanceMerge) (Res
 	content := "---\nname: " + delivery.orchestratorAgentName +
 		"\ndescription: " + orchestratorAgentDescription +
 		"\ndisable-model-invocation: true" +
-		"\nmodel: inherit\n---\n\n" + body + "\n"
+		"\nmainAgent: true\n---\n\n" + body + "\n"
 
 	agentWrite, err := filemerge.WriteFileAtomic(agentPath, []byte(content), filemerge.ExistingFileMode(agentPath, 0o644))
 	if err != nil {
