@@ -40,10 +40,10 @@ func TestRDDDefectWorkflowSkillContract(t *testing.T) {
 	for _, required := range []string{
 		"does not grant issue approval, label, review, exception, or merge authority",
 		"`disabled/unmanaged`", "do not start receipt reviews or fabricate approval",
-		"current `main`", "`status:approved`", "superseded or conflicting",
+		"current `main`", "superseded or conflicting",
 		"causal authority invariant", "rollback boundary", "every operator flow",
 		"one truthful black-box bench journey", "actual runtime E2E proof",
-		"Synthetic proxy coverage", "CodeGraph-first", "dedicated worktree",
+		"Synthetic proxy coverage", "Map impact with CodeGraph", "dedicated worktree",
 		"behavior-first tests", "source-mutating normalization", "400 additions plus deletions",
 		"independent read-only", "maintainer-owned", "unresolved_authority_decisions",
 	} {

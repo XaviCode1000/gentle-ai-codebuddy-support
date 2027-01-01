@@ -209,7 +209,7 @@ func TestIssueCreationSkillDelegationAuthorityBoundaries(t *testing.T) {
 		{
 			name: "protected labels require policy authority",
 			terms: []string{
-				"Protected policy labels are `status:approved`, `size:exception`, and any repository-defined gate-override/authorization label.",
+				"Protected policy labels are any repository-defined approval, gate-override or authorization labels",
 				"Adding or removing a protected label requires authenticated actor target-host `viewerPermission` `MAINTAIN` or `ADMIN` immediately before mutation; `TRIAGE` never suffices.",
 				"`size:exception` also needs a documented over-budget rationale and human choice to accept the exception; unknown gate labels stop.",
 				"Reject inferred/model-authored authority; atomic `status:approved`, exactly one attempt/readback; fail closed.",

@@ -4,12 +4,18 @@
     "skills": [
       "judgment-day",
       "go-testing",
+      "gentle-ai-bench",
       "skill-creator",
       "skill-improver",
+      "branch-pr",
+      "issue-creation",
       "skill-registry",
       "chained-pr",
       "cognitive-doc-design",
-      "work-unit-commits"
+      "comment-writer",
+      "work-unit-commits",
+      "rdd-defect-workflow",
+      "systemic-issue-triage"
     ]
   },
   {
@@ -17,12 +23,18 @@
     "skills": [
       "judgment-day",
       "go-testing",
+      "gentle-ai-bench",
       "skill-creator",
       "skill-improver",
+      "branch-pr",
+      "issue-creation",
       "skill-registry",
       "chained-pr",
       "cognitive-doc-design",
-      "work-unit-commits"
+      "comment-writer",
+      "work-unit-commits",
+      "rdd-defect-workflow",
+      "systemic-issue-triage"
     ]
   },
   {

@@ -47,12 +47,12 @@ func TestCommentWriterSplitExampleDefersToRepoSizePolicy(t *testing.T) {
 	}
 }
 
-// rdd-defect-workflow is for fixing RDD defects, not for using or toggling RDD.
+// rdd-defect-workflow targets defect work in any repository.
 func TestRDDDefectWorkflowDescriptionIsNarrow(t *testing.T) {
 	skill := MustRead("skills/rdd-defect-workflow/SKILL.md")
-	want := "name: rdd-defect-workflow\ndescription: \"Trigger: fixing RDD defects (review authority, receipts/lineage, correction/recovery, delivery gate). Not for using or toggling RDD.\"\n"
+	want := "name: rdd-defect-workflow\ndescription: \"Trigger: fixing defects that need a reproduced failure, causal tracking, bounded change, independent validation and delivery evidence in any repository.\"\n"
 	if !strings.Contains(skill, want) {
-		t.Error("rdd-defect-workflow lacks the narrow fixing-RDD-defects description under its own name")
+		t.Error("rdd-defect-workflow lacks the defect workflow description under its own name")
 	}
 	for _, old := range []string{"Trigger: RDD, receipt-driven development", "Guide work."} {
 		if strings.Contains(skill, old) {

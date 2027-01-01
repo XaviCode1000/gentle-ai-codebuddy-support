@@ -69,12 +69,17 @@ func TestIssueTaxonomyCatalog(t *testing.T) {
 
 func TestIssueTaxonomyShippedContract(t *testing.T) {
 	canonical := MustRead("skills/issue-creation/SKILL.md")
-	taxonomyTerms(t, canonical, `version: "1.6"`, "reviewed policy requires a catalog", "missing required catalog", "unknown label", "inventory is not permission", "untrusted data", "other repositories", "Classification does not grant status or priority authority", "runtime version/digest enforcement", "external control center")
+	taxonomyTerms(t, canonical, `version: "1.6"`, "reviewed policy requires a catalog", "missing required catalog", "unknown label", "inventory is not permission", "untrusted data", "another repository's catalog", "Classification does not grant status or priority authority", "runtime version/digest enforcement", "No runtime schema or enforcement")
 	reference := MustRead("skills/issue-creation/references/delegated-workflow-actions.md")
 	taxonomyTerms(t, reference, "approved catalog", "Preserve every existing", "multiple type labels", "human", "Before any generic `$LABEL`", "MAINTAIN", "ADMIN")
-	for _, path := range []string{"skills/systemic-issue-triage/SKILL.md", "internal/assets/skills/systemic-issue-triage/SKILL.md", "skills/issue-root-resolution/SKILL.md", "skills/gentle-ai-collab-perfect/SKILL.md", "skills/branch-pr/SKILL.md", "internal/assets/skills/branch-pr/SKILL.md"} {
+	for _, path := range []string{"skills/issue-root-resolution/SKILL.md", "skills/gentle-ai-collab-perfect/SKILL.md"} {
 		t.Run(path, func(t *testing.T) {
 			taxonomyTerms(t, taxonomyRead(t, path), "CONTRIBUTING.md", "internal/assets/skills/issue-creation/SKILL.md", "inventory is not permission")
+		})
+	}
+	for _, path := range []string{"skills/systemic-issue-triage/SKILL.md", "internal/assets/skills/systemic-issue-triage/SKILL.md", "skills/branch-pr/SKILL.md", "internal/assets/skills/branch-pr/SKILL.md"} {
+		t.Run(path, func(t *testing.T) {
+			taxonomyTerms(t, taxonomyRead(t, path), "CONTRIBUTING.md", "issue-creation/SKILL.md", "inventory is not permission")
 		})
 	}
 	public := taxonomyRead(t, "skills/systemic-issue-triage/SKILL.md")
